@@ -14,10 +14,14 @@ pub mod audio;
 pub mod bcrypt;
 #[cfg(not(windows))]
 pub mod com;
+#[cfg(not(windows))]
+pub mod crypt32;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 pub mod dstorage;
+#[cfg(not(windows))]
+pub mod etw;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
@@ -29,6 +33,8 @@ pub mod msvcp;
 #[cfg(not(windows))]
 pub mod msvcp_io;
 pub mod net;
+#[cfg(not(windows))]
+pub mod oleaut32;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
@@ -36,6 +42,8 @@ pub mod storage;
 pub mod wer;
 #[cfg(not(windows))]
 pub mod window;
+#[cfg(not(windows))]
+pub mod winrt;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -78,7 +86,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(net::module());
     all.push(rpcrt4::module());
     all.push(xmem::module());
-    all.push(xsystem::module());
+    // `advapi32.dll` exports the event tracing functions too.
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut system = xsystem::module();
+    #[cfg(not(windows))]
+    system.exports.extend(etw::exports());
+    all.push(system);
     #[cfg(not(windows))]
     all.push(msvcp::module());
     #[cfg(not(windows))]
@@ -89,6 +102,14 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(com::module());
     #[cfg(not(windows))]
     all.push(wer::module());
+    #[cfg(not(windows))]
+    all.push(etw::module());
+    #[cfg(not(windows))]
+    all.push(crypt32::module());
+    #[cfg(not(windows))]
+    all.push(oleaut32::module());
+    #[cfg(not(windows))]
+    all.push(winrt::module());
     #[cfg(not(windows))]
     all.push(window::module());
     #[cfg(not(windows))]

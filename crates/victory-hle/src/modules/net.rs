@@ -1305,6 +1305,22 @@ mod offline {
         no_handle(0)
     }
 
+    /// No handle of ours has options to read; a null `length` is refused
+    /// first.
+    pub extern "win64" fn WinHttpQueryOption(
+        _handle: Handle,
+        _option: u32,
+        _buffer: *mut c_void,
+        length: *mut u32,
+    ) -> i32 {
+        if length.is_null() {
+            // SAFETY: no pointers.
+            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+            return 0;
+        }
+        no_handle(0)
+    }
+
     /// `URL_COMPONENTS` as x64 lays it out: for each part, a pointer and a
     /// length.
     #[repr(C)]
@@ -1581,6 +1597,7 @@ mod offline {
             hle_export!(WinHttpSetTimeouts),
             hle_export!(WinHttpSetStatusCallback),
             hle_export!(WinHttpCloseHandle),
+            hle_export!(WinHttpQueryOption),
             ordinal("#1", accept as *const () as usize),
             ordinal("#3", closesocket as *const () as usize),
             ordinal("#6", getsockname as *const () as usize),
@@ -1801,6 +1818,11 @@ mod offline {
             );
             assert_eq!(WinHttpCloseHandle(null), 0);
             assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+            let mut len = 4;
+            assert_eq!(WinHttpQueryOption(null, 31, null, &mut len), 0);
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(WinHttpQueryOption(null, 31, null, count), 0);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
         }
 
         #[test]

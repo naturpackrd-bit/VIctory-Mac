@@ -19,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 
 use super::ucrt::heap;
 use super::win32::sync::{WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForMultipleObjects};
-use super::xgameruntime::Guid;
+use super::xgameruntime::{Guid, Methods};
 use crate::{HleExport, HleModule, hle_export};
 
 type HRESULT = i32;
@@ -30,7 +30,6 @@ const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 /// A null output pointer.
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
-#[allow(dead_code)]
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154_u32 as i32;
 const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32 as i32;
@@ -504,11 +503,9 @@ pub struct PropVariant {
 
 const _: () = assert!(std::mem::size_of::<PropVariant>() == 24);
 
-/// A `BSTR`'s block starts 4 bytes before its text, at its byte length.
+/// `oleaut32`'s `SysFreeString`.
 fn sys_free_string(text: u64) {
-    if text != 0 {
-        CoTaskMemFree((text - 4) as *mut c_void);
-    }
+    super::oleaut32::SysFreeString(text as *mut u16);
 }
 
 /// Calls an interface's `AddRef` (slot 1) or `Release` (slot 2).
@@ -626,14 +623,9 @@ fn string_bytes(text: u64, unit: usize) -> usize {
     (len + 1) * unit
 }
 
-/// A copy of a `BSTR` (its length prefix, text and NUL).
+/// A copy of a `BSTR` (its length prefix, text and NUL), by `oleaut32`.
 fn copy_bstr(text: u64) -> Option<u64> {
-    if text == 0 {
-        return Some(0);
-    }
-    // SAFETY: a BSTR's byte length is the 4 bytes before its text.
-    let len = unsafe { ((text - 4) as *const u32).read_unaligned() } as usize;
-    copy_bytes(text - 4, len + 6).map(|block| block + 4)
+    super::oleaut32::duplicate(text as *mut u16).map(|copy| copy as u64)
 }
 
 /// Copies what one element of type `vt` at `from` owns into the element at
@@ -727,6 +719,298 @@ pub extern "win64" fn PropVariantCopy(dest: *mut PropVariant, src: *const PropVa
     S_OK
 }
 
+// Server processes, contexts and marshaling.
+
+/// `CoAddRefServerProcess`'s count.
+static SERVER_PROCESS: AtomicU32 = AtomicU32::new(0);
+
+/// The new count.
+pub extern "win64" fn CoAddRefServerProcess() -> u32 {
+    SERVER_PROCESS.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// The new count; 0 stays 0.
+pub extern "win64" fn CoReleaseServerProcess() -> u32 {
+    match SERVER_PROCESS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+        Ok(old) => old - 1,
+        Err(_) => 0,
+    }
+}
+
+/// The one context every thread is in.
+const CONTEXT_TOKEN: usize = 0x00C0_7E47;
+
+/// [`CONTEXT_TOKEN`] once the thread is in an apartment (its own, or the
+/// implicit multi-threaded one).
+pub extern "win64" fn CoGetContextToken(token: *mut usize) -> HRESULT {
+    if token.is_null() {
+        return E_POINTER;
+    }
+    let joined = COM.with(Cell::get).0 > 0 || MTA_USAGE.load(Ordering::Acquire) > 0;
+    if !joined {
+        return CO_E_NOTINITIALIZED;
+    }
+    // SAFETY: checked non-null; the title's output.
+    unsafe { token.write(CONTEXT_TOKEN) };
+    S_OK
+}
+
+/// No object context is here.
+pub extern "win64" fn CoGetObjectContext(_iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: checked non-null; the title's output.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    warn_once("CoGetObjectContext", "no object context here");
+    E_NOINTERFACE
+}
+
+const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+
+const IID_IUNKNOWN: Guid = Guid::new(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_IMARSHAL: Guid = Guid::new(3, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_ISTREAM: Guid = Guid::new(0xC, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_ISEQUENTIALSTREAM: Guid = Guid::new(
+    0x0C73_3A30,
+    0x2A1C,
+    0x11CE,
+    [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D],
+);
+
+type QueryInterface = extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT;
+
+/// Method `slot` of a COM interface of the title's.
+///
+/// # Safety
+/// `object` is a live interface pointer and `F` the slot's signature.
+unsafe fn method<F: Copy>(object: *mut c_void, slot: usize) -> F {
+    // SAFETY: the caller's interface: its first word is its method table.
+    unsafe {
+        let table = *object.cast::<*const usize>();
+        std::mem::transmute_copy(&*table.add(slot))
+    }
+}
+
+/// A method of ours not implemented (any arguments: none is read).
+extern "win64" fn not_implemented(_this: *mut c_void) -> HRESULT {
+    E_NOTIMPL
+}
+
+/// The free-threaded marshaler, aggregated into `outer`.
+#[repr(C)]
+struct Marshaler {
+    vtable: *const *const (),
+    refs: AtomicU32,
+    outer: *mut c_void,
+}
+
+extern "win64" fn marshaler_query(
+    this: *mut Marshaler,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if iid.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: checked non-null; the caller's IID.
+    let wanted = unsafe { iid.read_unaligned() };
+    if wanted == IID_IUNKNOWN || wanted == IID_IMARSHAL {
+        marshaler_add_ref(this);
+        // SAFETY: checked non-null; the caller's output.
+        unsafe { out.write(this.cast()) };
+        return S_OK;
+    }
+    // SAFETY: our object, alive until its last release; `outer` is the
+    // title's live controlling object.
+    unsafe {
+        let outer = (*this).outer;
+        method::<QueryInterface>(outer, 0)(outer, iid, out)
+    }
+}
+
+extern "win64" fn marshaler_add_ref(this: *mut Marshaler) -> u32 {
+    // SAFETY: our object, alive until its last release.
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "win64" fn marshaler_release(this: *mut Marshaler) -> u32 {
+    // SAFETY: as in `marshaler_add_ref`.
+    let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
+    if left == 0 {
+        // SAFETY: made by `CoCreateFreeThreadedMarshaler`; the last reference.
+        drop(unsafe { Box::from_raw(this) });
+    }
+    left
+}
+
+/// `IMarshal`: IUnknown's three, then six methods none of which is needed
+/// in one process.
+static MARSHALER: Methods<9> = Methods([
+    marshaler_query as *const (),
+    marshaler_add_ref as *const (),
+    marshaler_release as *const (),
+    not_implemented as *const (), // GetUnmarshalClass
+    not_implemented as *const (), // GetMarshalSizeMax
+    not_implemented as *const (), // MarshalInterface
+    not_implemented as *const (), // UnmarshalInterface
+    not_implemented as *const (), // ReleaseMarshalData
+    not_implemented as *const (), // DisconnectObject
+]);
+
+/// The inner object of an aggregate with `outer`: its own `IUnknown` and
+/// `IMarshal` are itself (counted alone), anything else is `outer`'s.
+pub extern "win64" fn CoCreateFreeThreadedMarshaler(
+    outer: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if outer.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let marshaler = Box::new(Marshaler {
+        vtable: MARSHALER.0.as_ptr(),
+        refs: AtomicU32::new(1),
+        outer,
+    });
+    // SAFETY: checked non-null; the title's output.
+    unsafe { out.write(Box::into_raw(marshaler).cast()) };
+    S_OK
+}
+
+/// A "stream" holding an interface for another thread of this process.
+#[repr(C)]
+struct Stream {
+    vtable: *const *const (),
+    refs: AtomicU32,
+    /// The interface it was marshaled as (the receiver names its own).
+    _iid: Guid,
+    unknown: AtomicUsize,
+}
+
+/// Releases the held interface, if still held.
+fn drop_held(stream: &Stream) {
+    let held = stream.unknown.swap(0, Ordering::AcqRel);
+    interface_call(held as u64, 2);
+}
+
+extern "win64" fn stream_query(
+    this: *mut Stream,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if iid.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: checked non-null; the caller's IID.
+    let wanted = unsafe { iid.read_unaligned() };
+    let found = [IID_IUNKNOWN, IID_ISTREAM, IID_ISEQUENTIALSTREAM].contains(&wanted);
+    let object = if found {
+        this.cast()
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: checked non-null; the caller's output.
+    unsafe { out.write(object) };
+    if !found {
+        return E_NOINTERFACE;
+    }
+    stream_add_ref(this);
+    S_OK
+}
+
+extern "win64" fn stream_add_ref(this: *mut Stream) -> u32 {
+    // SAFETY: our object, alive until its last release.
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "win64" fn stream_release(this: *mut Stream) -> u32 {
+    // SAFETY: as in `stream_add_ref`.
+    let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
+    if left == 0 {
+        // SAFETY: made by `CoMarshalInterThreadInterfaceInStream`; the last
+        // reference.
+        let stream = unsafe { Box::from_raw(this) };
+        drop_held(&stream);
+    }
+    left
+}
+
+/// IUnknown's three and `IStream`'s eleven (`Read`, `Write`, `Seek`,
+/// `SetSize`, `CopyTo`, `Commit`, `Revert`, `LockRegion`, `UnlockRegion`,
+/// `Stat`, `Clone`): the stream carries a pointer, not bytes.
+static STREAM: Methods<14> = Methods([
+    stream_query as *const (),
+    stream_add_ref as *const (),
+    stream_release as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+    not_implemented as *const (),
+]);
+
+/// `unknown` (`AddRef`ed) in a stream of ours: our COM is free-threaded and
+/// both threads are in this process, so the hand-off is the pointer.
+pub extern "win64" fn CoMarshalInterThreadInterfaceInStream(
+    iid: *const Guid,
+    unknown: *mut c_void,
+    stream: *mut *mut c_void,
+) -> HRESULT {
+    if iid.is_null() || unknown.is_null() || stream.is_null() {
+        return E_INVALIDARG;
+    }
+    interface_call(unknown as u64, 1);
+    let held = Box::new(Stream {
+        vtable: STREAM.0.as_ptr(),
+        refs: AtomicU32::new(1),
+        // SAFETY: checked non-null; the title's IID.
+        _iid: unsafe { iid.read_unaligned() },
+        unknown: AtomicUsize::new(unknown as usize),
+    });
+    // SAFETY: checked non-null; the title's output.
+    unsafe { stream.write(Box::into_raw(held).cast()) };
+    S_OK
+}
+
+/// The interface of a stream of [`CoMarshalInterThreadInterfaceInStream`],
+/// as `iid`; the held pointer and the stream are released.
+pub extern "win64" fn CoGetInterfaceAndReleaseStream(
+    stream: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if stream.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's interface pointer: its first word is its table.
+    let ours = unsafe { *stream.cast::<*const *const ()>() } == STREAM.0.as_ptr();
+    if !ours {
+        warn_once(
+            "CoGetInterfaceAndReleaseStream",
+            "a stream that is not a marshaled interface of ours",
+        );
+        return E_INVALIDARG;
+    }
+    let stream = stream.cast::<Stream>();
+    // SAFETY: our stream, alive until its last release.
+    let held = unsafe { (*stream).unknown.load(Ordering::Acquire) } as *mut c_void;
+    let hr = if held.is_null() {
+        E_INVALIDARG
+    } else {
+        // SAFETY: the interface the stream holds a reference to.
+        unsafe { method::<QueryInterface>(held, 0)(held, iid, out) }
+    };
+    // SAFETY: as above.
+    drop_held(unsafe { &*stream });
+    stream_release(stream);
+    hr
+}
+
 fn exports() -> Vec<HleExport> {
     vec![
         hle_export!(CoInitializeEx),
@@ -756,6 +1040,13 @@ fn exports() -> Vec<HleExport> {
         hle_export!(IIDFromString),
         hle_export!(PropVariantClear),
         hle_export!(PropVariantCopy),
+        hle_export!(CoAddRefServerProcess),
+        hle_export!(CoReleaseServerProcess),
+        hle_export!(CoGetContextToken),
+        hle_export!(CoGetObjectContext),
+        hle_export!(CoCreateFreeThreadedMarshaler),
+        hle_export!(CoMarshalInterThreadInterfaceInStream),
+        hle_export!(CoGetInterfaceAndReleaseStream),
     ]
 }
 
@@ -897,8 +1188,150 @@ mod tests {
         assert_eq!(copy.vt, VT_EMPTY);
     }
 
+    /// A test object: counts its references and the `QueryInterface` calls
+    /// it answers (each with itself).
+    #[repr(C)]
+    struct Counted {
+        vtable: *const *const (),
+        refs: AtomicU32,
+        queries: AtomicU32,
+    }
+
+    extern "win64" fn counted_query(
+        this: *mut Counted,
+        _iid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        // SAFETY: the test's object and output.
+        unsafe {
+            (*this).queries.fetch_add(1, Ordering::Relaxed);
+            (*this).refs.fetch_add(1, Ordering::Relaxed);
+            out.write(this.cast());
+        }
+        S_OK
+    }
+
+    extern "win64" fn counted_add_ref(this: *mut Counted) -> u32 {
+        // SAFETY: the test's object.
+        unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+
+    extern "win64" fn counted_release(this: *mut Counted) -> u32 {
+        // SAFETY: the test's object.
+        unsafe { (*this).refs.fetch_sub(1, Ordering::Relaxed) - 1 }
+    }
+
+    static COUNTED: Methods<3> = Methods([
+        counted_query as *const (),
+        counted_add_ref as *const (),
+        counted_release as *const (),
+    ]);
+
+    fn counted() -> Counted {
+        Counted {
+            vtable: COUNTED.0.as_ptr(),
+            refs: AtomicU32::new(1),
+            queries: AtomicU32::new(0),
+        }
+    }
+
+    fn call(object: *mut c_void, slot: usize) -> u32 {
+        // SAFETY: a live interface; slots 1 and 2 are `AddRef`/`Release`.
+        unsafe { method::<extern "win64" fn(*mut c_void) -> u32>(object, slot)(object) }
+    }
+
+    fn query(object: *mut c_void, iid: &Guid, out: &mut *mut c_void) -> HRESULT {
+        // SAFETY: a live interface; slot 0 is `QueryInterface`.
+        unsafe { method::<QueryInterface>(object, 0)(object, iid, out) }
+    }
+
+    #[test]
+    fn server_process_and_context() {
+        let first = CoAddRefServerProcess();
+        assert!(first >= 1);
+        CoReleaseServerProcess();
+        std::thread::spawn(|| {
+            let mut token = 0;
+            if MTA_USAGE.load(Ordering::Acquire) == 0 {
+                assert_eq!(CoGetContextToken(&mut token), CO_E_NOTINITIALIZED);
+            }
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), 0), S_OK);
+            assert_eq!(CoGetContextToken(&mut token), S_OK);
+            assert_eq!(token, CONTEXT_TOKEN);
+            CoUninitialize();
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(CoGetObjectContext(&IID_IUNKNOWN, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn the_free_threaded_marshaler_delegates() {
+        let outer = counted();
+        let outer_ptr = (&raw const outer).cast_mut().cast::<c_void>();
+        let mut inner = std::ptr::null_mut();
+        assert_eq!(
+            CoCreateFreeThreadedMarshaler(std::ptr::null_mut(), &mut inner),
+            E_INVALIDARG
+        );
+        assert_eq!(CoCreateFreeThreadedMarshaler(outer_ptr, &mut inner), S_OK);
+        let mut marshal = std::ptr::null_mut();
+        assert_eq!(query(inner, &IID_IMARSHAL, &mut marshal), S_OK);
+        assert_eq!(marshal, inner);
+        let mut unknown = std::ptr::null_mut();
+        assert_eq!(query(inner, &IID_IUNKNOWN, &mut unknown), S_OK);
+        assert_eq!(unknown, inner);
+        assert_eq!(outer.queries.load(Ordering::Relaxed), 0);
+        let mut other = std::ptr::null_mut();
+        assert_eq!(query(inner, &IID_ISTREAM, &mut other), S_OK);
+        assert_eq!(other, outer_ptr, "delegated to the outer object");
+        assert_eq!(outer.queries.load(Ordering::Relaxed), 1);
+        assert_eq!(call(other, 2), 1);
+        // The inner's own count: 1 + the two queries it answered.
+        assert_eq!(call(inner, 1), 4);
+        for left in [3, 2, 1, 0] {
+            assert_eq!(call(inner, 2), left);
+        }
+        assert_eq!(outer.refs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn interfaces_pass_between_threads_in_a_stream() {
+        let object = counted();
+        let object_ptr = (&raw const object).cast_mut().cast::<c_void>();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(
+            CoMarshalInterThreadInterfaceInStream(&IID_IUNKNOWN, object_ptr, &mut stream),
+            S_OK
+        );
+        assert_eq!(object.refs.load(Ordering::Relaxed), 2);
+        let (stream, address) = (stream as usize, object_ptr as usize);
+        std::thread::spawn(move || {
+            let mut out = std::ptr::null_mut();
+            let stream = stream as *mut c_void;
+            assert_eq!(
+                CoGetInterfaceAndReleaseStream(stream, &IID_IUNKNOWN, &mut out),
+                S_OK
+            );
+            assert_eq!(out as usize, address, "the same pointer");
+            call(out, 2);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(object.refs.load(Ordering::Relaxed), 1, "back to its start");
+        let not_ours = counted();
+        let not_ours = (&raw const not_ours).cast_mut().cast::<c_void>();
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            CoGetInterfaceAndReleaseStream(not_ours, &IID_IUNKNOWN, &mut out),
+            E_INVALIDARG
+        );
+    }
+
     #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 27);
+        assert_eq!(exports().len(), 34);
     }
 }
