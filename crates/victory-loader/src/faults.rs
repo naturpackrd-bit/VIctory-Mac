@@ -453,6 +453,13 @@ fn report_state(r: &Registers, out: &mut impl Write) {
         "  r12 {:#x}  r13 {:#x}  r14 {:#x}  r15 {:#x}",
         r.r12, r.r13, r.r14, r.r15
     );
+    // An argument register pointing at text in an image: an assertion's
+    // message, a file name, a format string.
+    for (name, value) in [("rcx", r.rcx), ("rdx", r.rdx), ("r8", r.r8), ("r9", r.r9)] {
+        if let Some(text) = text_at(value) {
+            let _ = writeln!(out, "  {name} -> {text:?}");
+        }
+    }
     let _ = write!(out, "  stack:");
     for i in 0..8 {
         let mut value = [0u8; 8];
@@ -468,6 +475,24 @@ fn report_state(r: &Registers, out: &mut impl Write) {
         }
     }
     let _ = writeln!(out);
+}
+
+/// The printable ASCII text at `address` (up to 96 bytes, to a NUL), when
+/// the address is in a mapped image and at least 4 such bytes start there.
+fn text_at(address: u64) -> Option<String> {
+    if !crate::images::is_title(address as usize) {
+        return None;
+    }
+    let mut bytes = [0u8; 96];
+    if !Host::read_into(address as usize, &mut bytes) {
+        return None;
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let text = &bytes[..end];
+    let printable = text
+        .iter()
+        .all(|&b| (0x20..0x7F).contains(&b) || b == b'\n' || b == b'\t');
+    (text.len() >= 4 && printable).then(|| String::from_utf8_lossy(text).into_owned())
 }
 
 // The decoder `console_insn.rs` includes on Windows. Here and not in `zen2`:
