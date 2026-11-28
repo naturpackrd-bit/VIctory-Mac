@@ -425,9 +425,11 @@ fn register_class(class: &WNDCLASSEXW, unicode: bool) -> u16 {
         name_a(class.class_name as *const u8)
     };
     let Some(name) = name else {
+        tracing::warn!("RegisterClass: no class name");
         return fail(ERROR_INVALID_PARAMETER, 0);
     };
     if class.cls_extra < 0 || class.wnd_extra < 0 {
+        tracing::warn!("RegisterClass: negative extra bytes");
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let mut classes = classes();
@@ -436,8 +438,15 @@ fn register_class(class: &WNDCLASSEXW, unicode: bool) -> u16 {
         .iter()
         .any(|c| c.registered && matches_name(c, &name) && instance_of(c.instance) == instance);
     if taken {
+        tracing::warn!(class = %name_text(&name), "RegisterClass: the class exists already");
         return fail(ERROR_CLASS_ALREADY_EXISTS, 0);
     }
+    tracing::info!(
+        class = %name_text(&name),
+        style = format_args!("{:#x}", class.style),
+        wndproc = format_args!("{:#x}", class.wndproc),
+        "window class registered"
+    );
     let atom = match &name {
         Name::Atom(a) => *a,
         Name::Text(t) => atom(t),
@@ -485,7 +494,10 @@ pub extern "win64" fn RegisterClassA(class: *const WNDCLASSA) -> u16 {
 pub extern "win64" fn RegisterClassExW(class: *const WNDCLASSEXW) -> u16 {
     match read(class).filter(|c| c.size == 80) {
         Some(class) => register_class(&class, true),
-        None => fail(ERROR_INVALID_PARAMETER, 0),
+        None => {
+            tracing::warn!("RegisterClassExW: no class, or cbSize is not 80");
+            fail(ERROR_INVALID_PARAMETER, 0)
+        }
     }
 }
 
@@ -919,6 +931,7 @@ struct Create {
 /// `CreateWindowEx`'s body.
 fn create_window(args: Create) -> HWND {
     let Some(class_name) = args.class.clone() else {
+        tracing::warn!("CreateWindowEx: no class name");
         return fail(ERROR_CANNOT_FIND_WND_CLASS, 0);
     };
     // The window's thread has a queue from now until it ends, when the
@@ -927,6 +940,11 @@ fn create_window(args: Create) -> HWND {
     let (class, wndproc, wnd_extra, unicode) = {
         let classes = classes();
         let Some(i) = find_class(&classes, &class_name, args.instance) else {
+            tracing::warn!(
+                class = %name_text(&class_name),
+                instance = format_args!("{:#x}", args.instance),
+                "CreateWindowEx: no such class for the instance"
+            );
             return fail(ERROR_CANNOT_FIND_WND_CLASS, 0);
         };
         let c = &classes[i];
@@ -1019,14 +1037,29 @@ fn create_window(args: Create) -> HWND {
     };
     let cs_pointer = (&raw const cs) as isize;
     if call(wndproc, hwnd, WM_NCCREATE, 0, cs_pointer) == 0 {
+        tracing::warn!(
+            class = %name_text(&class_name),
+            "CreateWindowEx: the window procedure refused WM_NCCREATE"
+        );
         live(hwnd, |w| w.destroyed = true);
         return 0;
     }
     if call(wndproc, hwnd, WM_CREATE, 0, cs_pointer) == -1 {
+        tracing::warn!(
+            class = %name_text(&class_name),
+            "CreateWindowEx: the window procedure refused WM_CREATE (-1)"
+        );
         DestroyWindow(hwnd);
         return 0;
     }
     drop((keep_wide, keep_narrow));
+    tracing::info!(
+        hwnd = format_args!("{hwnd:#x}"),
+        class = %name_text(&class_name),
+        style = format_args!("{:#x}", args.style),
+        size = format_args!("{w}x{h}"),
+        "window created"
+    );
     if args.style & WS_VISIBLE != 0 {
         show(hwnd, SW_SHOW);
     }
