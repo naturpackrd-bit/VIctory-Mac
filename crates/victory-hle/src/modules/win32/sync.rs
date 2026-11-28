@@ -583,9 +583,21 @@ static TIMERS: Mutex<Vec<Weak<dyn Object>>> = Mutex::new(Vec::new());
 static TIMERS_CHANGED: Condvar = Condvar::new();
 
 /// The file time (100 ns since 1601) of a host time.
-fn file_time_value(time: SystemTime) -> u64 {
+pub(crate) fn file_time_value(time: SystemTime) -> u64 {
     let time = file_time_of(time);
     u64::from(time.high) << 32 | u64::from(time.low)
+}
+
+/// A due time as `SetWaitableTimer` takes it (negative: that many 100 ns
+/// from now; positive: an absolute file time; 0: now): the 100 ns ticks
+/// from now until then (0 for a time past) and the due time as a file time.
+pub(crate) fn due_ticks(due: i64) -> (u64, u64) {
+    let now = file_time_value(SystemTime::now());
+    match due {
+        ..0 => (due.unsigned_abs(), now.saturating_add(due.unsigned_abs())),
+        0 => (0, now),
+        _ => ((due as u64).saturating_sub(now), due as u64),
+    }
 }
 
 /// The timer thread: signals each armed timer at its due time, arms a
@@ -777,12 +789,7 @@ pub extern "win64" fn SetWaitableTimer(
     };
     // SAFETY: checked non-null; the title's LARGE_INTEGER.
     let due = unsafe { due.read_unaligned() };
-    let now = file_time_value(SystemTime::now());
-    let (ticks, due_time) = match due {
-        ..0 => (due.unsigned_abs(), now.saturating_add(due.unsigned_abs())),
-        0 => (0, now),
-        _ => ((due as u64).saturating_sub(now), due as u64),
-    };
+    let (ticks, due_time) = due_ticks(due);
     let delay = Duration::from_nanos(ticks.saturating_mul(100));
     let mut timers = lock(&TIMERS);
     let weak = Arc::downgrade(&object);

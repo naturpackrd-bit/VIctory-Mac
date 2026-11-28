@@ -885,8 +885,28 @@ pub extern "win64" fn GetComputerNameExW(_kind: i32, buffer: *mut u16, len: *mut
     computer_name(buffer, len, ERROR_MORE_DATA)
 }
 
+/// The clock's adjustment: none (`disabled`), and a 15.625 ms tick both as
+/// the adjustment and the increment, in 100 ns units, as Windows reports
+/// with no adjustment applied.
+pub extern "win64" fn GetSystemTimeAdjustment(
+    adjustment: *mut DWORD,
+    increment: *mut DWORD,
+    disabled: *mut BOOL,
+) -> BOOL {
+    const TICK: DWORD = 156_250;
+    let disabled = disabled.cast::<DWORD>();
+    for (out, value) in [(adjustment, TICK), (increment, TICK), (disabled, 1)] {
+        if !out.is_null() {
+            // SAFETY: checked non-null; the title's output.
+            unsafe { out.write_unaligned(value) };
+        }
+    }
+    TRUE
+}
+
 pub(crate) fn exports() -> Vec<HleExport> {
     vec![
+        hle_export!(GetSystemTimeAdjustment),
         hle_export!(QueryPerformanceCounter),
         hle_export!(QueryPerformanceFrequency),
         hle_export!(GetTickCount),
@@ -933,6 +953,16 @@ mod tests {
         let teb = victory_loader::teb::attach_current_thread();
         // SAFETY: this thread's own TEB.
         unsafe { (*(teb as *const victory_loader::teb::Teb)).last_error }
+    }
+
+    #[test]
+    fn the_time_adjustment_is_off() {
+        let (mut adjustment, mut increment, mut disabled) = (0, 0, 0);
+        assert_eq!(
+            GetSystemTimeAdjustment(&mut adjustment, &mut increment, &mut disabled),
+            TRUE
+        );
+        assert_eq!((adjustment, increment, disabled), (156_250, 156_250, TRUE));
     }
 
     #[test]

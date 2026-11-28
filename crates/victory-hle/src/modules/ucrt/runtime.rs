@@ -691,6 +691,41 @@ pub extern "win64" fn _invalid_parameter_noinfo() {
     _invalid_parameter(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, 0);
 }
 
+/// The C runtime's report of an invalid parameter with no handler: logs
+/// what it is given and ends the process as
+/// `_invalid_parameter_noinfo_noreturn` does (`kernel.rs`).
+pub extern "win64" fn _invoke_watson(
+    expression: *const u16,
+    function: *const u16,
+    file: *const u16,
+    line: u32,
+    _reserved: usize,
+) -> ! {
+    tracing::error!(
+        expression = ?wide_text(expression),
+        function = ?wide_text(function),
+        file = ?wide_text(file),
+        line,
+        "the C runtime invokes Watson"
+    );
+    crate::modules::kernel::_invalid_parameter_noinfo_noreturn()
+}
+
+/// `assert`'s failure: `Assertion failed: <message>, file <file>, line
+/// <line>` on the C runtime's `stderr`, then `abort`.
+pub extern "win64" fn _wassert(message: *const u16, file: *const u16, line: u32) -> ! {
+    let text = format!(
+        "Assertion failed: {}, file {}, line {line}\n",
+        wide_text(message).unwrap_or_default(),
+        wide_text(file).unwrap_or_default(),
+    );
+    tracing::error!(target: "title", "{}", text.trim_end());
+    let stderr = super::stdio::__acrt_iob_func(2);
+    super::stdio::fwrite(text.as_ptr().cast(), 1, text.len(), stderr);
+    super::stdio::fflush(stderr);
+    crate::modules::kernel::abort()
+}
+
 /// A handler without arguments (`_purecall_handler`).
 pub type PurecallHandler = Option<extern "win64" fn()>;
 
@@ -2112,6 +2147,8 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(_get_thread_local_invalid_parameter_handler),
         hle_export!(_invalid_parameter),
         hle_export!(_invalid_parameter_noinfo),
+        hle_export!(_invoke_watson),
+        hle_export!(_wassert),
         hle_export!(_set_purecall_handler),
         hle_export!(_get_purecall_handler),
         hle_export!(_purecall),
@@ -2710,6 +2747,6 @@ mod tests {
 
     #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 111);
+        assert_eq!(exports().len(), 113);
     }
 }

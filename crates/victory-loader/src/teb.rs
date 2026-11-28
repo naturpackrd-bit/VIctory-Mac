@@ -20,7 +20,7 @@
 //!
 //! Not yet (docs/macos.md): TLS callbacks; a PEB with contents (titles get
 //! a zeroed one); `gs` accesses in other forms than a `mov`, a `mov` with
-//! another prefix (`66`, `F0`, ...) and a store of `rsp` (mapping refuses
+//! another prefix after `gs` (`66`, `F0`, ...) and a store of `rsp` (mapping refuses
 //! the image and names them; `victory inspect --teb` lists an image's).
 
 use std::cell::RefCell;

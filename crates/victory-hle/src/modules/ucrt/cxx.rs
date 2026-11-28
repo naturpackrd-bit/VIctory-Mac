@@ -1875,6 +1875,33 @@ pub extern "win64" fn _set_se_translator(translator: SeTranslator) -> SeTranslat
     unsafe { std::mem::transmute::<usize, SeTranslator>(old) }
 }
 
+/// vcruntime's `__AdjustPointer`: [`adjust_pointer`] on the title's object
+/// (null stays null).
+pub extern "win64" fn __AdjustPointer(this: *mut c_void, pmd: *const Pmd) -> *mut c_void {
+    if this.is_null() || pmd.is_null() {
+        return this;
+    }
+    // SAFETY: the title's PMD, and for a virtual base its object's vbtable.
+    unsafe { adjust_pointer(this as u64, pmd.read_unaligned()) as *mut c_void }
+}
+
+/// No WinRT exceptions here: `*is_bad_alloc` 0, no information.
+pub extern "win64" fn __GetPlatformExceptionInfo(is_bad_alloc: *mut i32) -> *mut c_void {
+    if !is_bad_alloc.is_null() {
+        // SAFETY: checked non-null; the title's output.
+        unsafe { is_bad_alloc.write_unaligned(0) };
+    }
+    std::ptr::null_mut()
+}
+
+/// The WinRT out-of-memory callback: kept, never called.
+static WINRT_OUT_OF_MEMORY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Keeps the callback (WinRT exceptions never happen here).
+pub extern "win64" fn _SetWinRTOutOfMemoryExceptionCallback(callback: *mut c_void) {
+    WINRT_OUT_OF_MEMORY.store(callback as usize, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) fn exports() -> Vec<HleExport> {
     vec![
         hle_export!(__std_terminate),
@@ -1899,6 +1926,9 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(__CxxRegisterExceptionObject),
         hle_export!(__CxxUnregisterExceptionObject),
         hle_export!(_set_se_translator),
+        hle_export!(__AdjustPointer),
+        hle_export!(__GetPlatformExceptionInfo),
+        hle_export!(_SetWinRTOutOfMemoryExceptionCallback),
     ]
 }
 
@@ -2261,6 +2291,15 @@ mod tests {
         };
         // SAFETY: as above.
         assert_eq!(unsafe { adjust_pointer(at, both) }, at + 0x34);
+
+        // The export, the same.
+        let this = at as *mut c_void;
+        assert_eq!(__AdjustPointer(this, &plain) as u64, at + 8);
+        assert_eq!(__AdjustPointer(this, &virtual_base) as u64, at + 0x30);
+        assert!(__AdjustPointer(std::ptr::null_mut(), &plain).is_null());
+        let mut bad_alloc = 1;
+        assert!(__GetPlatformExceptionInfo(&mut bad_alloc).is_null());
+        assert_eq!(bad_alloc, 0);
     }
 
     #[test]
@@ -2485,6 +2524,6 @@ mod tests {
 
     #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 18);
+        assert_eq!(exports().len(), 21);
     }
 }

@@ -12,6 +12,7 @@ pub mod memory;
 pub mod pipes;
 pub mod process;
 pub mod sync;
+pub mod threadpool;
 pub mod threads;
 pub mod time;
 
@@ -22,6 +23,7 @@ pub(crate) fn module() -> HleModule {
     exports.extend(handles::exports());
     exports.extend(sync::exports());
     exports.extend(threads::exports());
+    exports.extend(threadpool::exports());
     exports.extend(memory::exports());
     exports.extend(time::exports());
     exports.extend(files::exports());

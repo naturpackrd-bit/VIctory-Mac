@@ -4,7 +4,11 @@
 //! There is no time zone yet: local time is UTC (`_localtime64_s` is
 //! `_gmtime64_s`, `_mktime64` is `_mkgmtime64`), with no daylight saving,
 //! and the zone's name is "UTC". The civil-date arithmetic is Howard
-//! Hinnant's, copied from `win32/time.rs` (private there).
+//! Hinnant's, copied from `win32/time.rs` (private there). The STL's
+//! helpers (`_Strftime`, `_Getdays`, `_Gettnames` and kin, which
+//! Microsoft's MSVCP140 imports from here) give the "C" locale's names:
+//! `_Strftime` does not read the locale data it is passed.
+#![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -544,6 +548,152 @@ pub extern "win64" fn _wcsftime_l(
     wcsftime(buffer, max, format, tm)
 }
 
+/// The STL's `strftime` (MSVCP140 calls it): the locale data it passes
+/// (a block from [`_Gettnames`]) is not read: the "C" names are used
+/// whatever it says.
+pub extern "win64" fn _Strftime(
+    buffer: *mut c_char,
+    max: usize,
+    format: *const c_char,
+    tm: *const Tm,
+    _lc_time_arg: *mut c_void,
+) -> usize {
+    strftime(buffer, max, format, tm)
+}
+
+/// See [`_Strftime`]; the wide form.
+pub extern "win64" fn _Wcsftime(
+    buffer: *mut u16,
+    max: usize,
+    format: *const u16,
+    tm: *const Tm,
+    _lc_time_arg: *mut c_void,
+) -> usize {
+    wcsftime(buffer, max, format, tm)
+}
+
+/// `:Sun:Sunday:Mon:Monday:...` from full names.
+fn name_list(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| format!(":{}:{name}", &name[..3]))
+        .collect()
+}
+
+/// A copy of `text` with its NUL in a block from `malloc` (the caller frees
+/// it); null when there is no room.
+fn narrow_block(text: &str) -> *mut c_char {
+    let block = super::heap::malloc(text.len() + 1).cast::<u8>();
+    if !block.is_null() {
+        // SAFETY: a fresh block of `len + 1` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), block, text.len());
+            block.add(text.len()).write(0);
+        }
+    }
+    block.cast()
+}
+
+/// [`narrow_block`] in UTF-16.
+fn wide_block(text: &str) -> *mut u16 {
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let block = super::heap::malloc(units.len() * 2).cast::<u16>();
+    if !block.is_null() {
+        // SAFETY: a fresh block of `units.len()` units.
+        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), block, units.len()) };
+    }
+    block
+}
+
+/// The "C" locale's day names, `:Sun:Sunday:...:Sat:Saturday`, in a block
+/// from `malloc` the caller frees.
+pub extern "win64" fn _Getdays() -> *mut c_char {
+    narrow_block(&name_list(&DAYS))
+}
+
+/// The "C" locale's month names, `:Jan:January:...:Dec:December`, in a
+/// block from `malloc` the caller frees.
+pub extern "win64" fn _Getmonths() -> *mut c_char {
+    narrow_block(&name_list(&MONTHS))
+}
+
+/// [`_Getdays`] in UTF-16.
+pub extern "win64" fn _W_Getdays() -> *mut u16 {
+    wide_block(&name_list(&DAYS))
+}
+
+/// [`_Getmonths`] in UTF-16.
+pub extern "win64" fn _W_Getmonths() -> *mut u16 {
+    wide_block(&name_list(&MONTHS))
+}
+
+/// `__crt_lc_time_data`'s size: 43 narrow string pointers, the calendar
+/// type and the reference count, 44 wide string pointers.
+const LC_TIME_DATA: usize = 704;
+
+/// The "C" locale's time strings in `__crt_lc_time_data`'s order: the day
+/// abbreviations and names, the month abbreviations and names, AM and PM,
+/// the short date, long date and time formats.
+fn time_strings() -> Vec<String> {
+    let abbreviation = |name: &&str| name[..3].to_owned();
+    let mut strings: Vec<String> = DAYS.iter().map(abbreviation).collect();
+    strings.extend(DAYS.iter().map(|name| (*name).to_owned()));
+    strings.extend(MONTHS.iter().map(abbreviation));
+    strings.extend(MONTHS.iter().map(|name| (*name).to_owned()));
+    strings.extend(["AM", "PM", "MM/dd/yy", "dddd, MMMM dd, yyyy", "HH:mm:ss"].map(str::to_owned));
+    strings
+}
+
+/// A `__crt_lc_time_data` for the "C" locale and the strings it points
+/// into, in one block from `malloc` the caller frees: the narrow pointers
+/// at 0, the calendar type (1) at 344, the reference count (0) at 348, the
+/// wide pointers at 352 (with the locale name, L"C", last). The STL hands
+/// it back to [`_Strftime`], which does not read it.
+pub extern "win64" fn _Gettnames() -> *mut c_void {
+    let narrow = time_strings();
+    let mut wide = narrow.clone();
+    wide.push("C".to_owned());
+    let narrow_bytes: usize = narrow.iter().map(|s| s.len() + 1).sum();
+    let wide_at = LC_TIME_DATA + narrow_bytes.next_multiple_of(2);
+    let wide_bytes: usize = wide
+        .iter()
+        .map(|s| 2 * (s.encode_utf16().count() + 1))
+        .sum();
+    let block = super::heap::malloc(wide_at + wide_bytes).cast::<u8>();
+    if block.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: every write is inside the fresh block of `wide_at +
+    // wide_bytes` bytes, laid out above.
+    unsafe {
+        let slots = block.cast::<usize>();
+        let mut at = LC_TIME_DATA;
+        for (i, text) in narrow.iter().enumerate() {
+            let place = block.add(at);
+            std::ptr::copy_nonoverlapping(text.as_ptr(), place, text.len());
+            place.add(text.len()).write(0);
+            slots.add(i).write_unaligned(place as usize);
+            at += text.len() + 1;
+        }
+        block.add(344).cast::<i32>().write_unaligned(1);
+        block.add(348).cast::<i32>().write_unaligned(0);
+        let mut at = wide_at;
+        for (i, text) in wide.iter().enumerate() {
+            let place = block.add(at).cast::<u16>();
+            let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            std::ptr::copy_nonoverlapping(units.as_ptr(), place, units.len());
+            slots.add(352 / 8 + i).write_unaligned(place as usize);
+            at += 2 * units.len();
+        }
+    }
+    block.cast()
+}
+
+/// See [`_Gettnames`]: the same block.
+pub extern "win64" fn _W_Gettnames() -> *mut c_void {
+    _Gettnames()
+}
+
 /// `asctime`'s text: `Www Mmm dd hh:mm:ss yyyy\n`; `None` for fields out of
 /// range.
 fn asctime_text(tm: *const Tm) -> Option<String> {
@@ -887,6 +1037,14 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(wcsftime),
         hle_export!(_strftime_l),
         hle_export!(_wcsftime_l),
+        hle_export!(_Strftime),
+        hle_export!(_Wcsftime),
+        hle_export!(_Getdays),
+        hle_export!(_Getmonths),
+        hle_export!(_W_Getdays),
+        hle_export!(_W_Getmonths),
+        hle_export!(_Gettnames),
+        hle_export!(_W_Gettnames),
         hle_export!(asctime_s),
         hle_export!(_ctime64_s),
         hle_export!(_wasctime_s),
@@ -1109,7 +1267,76 @@ mod tests {
     }
 
     #[test]
+    fn the_stl_gets_the_c_names() {
+        let tm = gm(951_782_400);
+        let mut buffer = [0 as c_char; 64];
+        let n = _Strftime(
+            buffer.as_mut_ptr(),
+            64,
+            c"%A %B %d %Y".as_ptr(),
+            &tm,
+            std::ptr::null_mut(),
+        );
+        // SAFETY: NUL-terminated by `_Strftime`.
+        let text = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+        assert_eq!(text.to_str(), Ok("Tuesday February 29 2000"));
+        assert_eq!(n, text.count_bytes());
+        let format: Vec<u16> = "%a %b".encode_utf16().chain([0]).collect();
+        let mut wide = [0u16; 16];
+        let n = _Wcsftime(
+            wide.as_mut_ptr(),
+            16,
+            format.as_ptr(),
+            &tm,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(String::from_utf16_lossy(&wide[..n]), "Tue Feb");
+
+        let days = _Getdays();
+        // SAFETY: a NUL-terminated block of ours.
+        let text = unsafe { CStr::from_ptr(days) }.to_str().unwrap().to_owned();
+        assert!(text.starts_with(":Sun:Sunday:Mon:Monday:"));
+        assert!(text.ends_with(":Sat:Saturday"));
+        super::super::heap::free(days.cast());
+        let months = _W_Getmonths();
+        // SAFETY: as above.
+        let units = unsafe { super::super::string::wide_units(months) };
+        let text = String::from_utf16_lossy(units);
+        assert!(text.starts_with(":Jan:January:") && text.ends_with(":Dec:December"));
+        super::super::heap::free(months.cast());
+
+        let names = _Gettnames().cast::<u8>();
+        assert!(!names.is_null());
+        // SAFETY: the block `_Gettnames` lays out.
+        unsafe {
+            let narrow = |at: usize| {
+                let pointer = names.add(at).cast::<*const c_char>().read_unaligned();
+                CStr::from_ptr(pointer).to_str().unwrap().to_owned()
+            };
+            let wide = |at: usize| {
+                let pointer = names.add(at).cast::<*const u16>().read_unaligned();
+                String::from_utf16_lossy(super::super::string::wide_units(pointer))
+            };
+            assert_eq!(narrow(0), "Sun");
+            assert_eq!(narrow(56), "Sunday");
+            assert_eq!(narrow(112 + 8), "Feb");
+            assert_eq!(narrow(208 + 11 * 8), "December");
+            assert_eq!((narrow(304), narrow(312)), ("AM".into(), "PM".into()));
+            assert_eq!(narrow(320), "MM/dd/yy");
+            assert_eq!(narrow(328), "dddd, MMMM dd, yyyy");
+            assert_eq!(narrow(336), "HH:mm:ss");
+            assert_eq!(names.add(344).cast::<i32>().read_unaligned(), 1);
+            assert_eq!(names.add(348).cast::<i32>().read_unaligned(), 0);
+            assert_eq!(wide(352), "Sun");
+            assert_eq!(wide(560), "January");
+            assert_eq!(wide(688), "HH:mm:ss");
+            assert_eq!(wide(696), "C");
+        }
+        super::super::heap::free(names.cast());
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 45);
+        assert_eq!(exports().len(), 53);
     }
 }

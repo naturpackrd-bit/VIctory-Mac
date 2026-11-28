@@ -1806,10 +1806,10 @@ pub extern "win64" fn MoveFileW(from: *const u16, to: *const u16) -> BOOL {
 }
 
 /// Copies a file; an existing target is replaced unless `fail_if_exists`.
-pub extern "win64" fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: BOOL) -> BOOL {
-    let result = locate(wide(from)).and_then(|(_, source)| {
+fn copy_file(from: *const u16, to: *const u16, fail_if_exists: bool) -> Result<(), u32> {
+    locate(wide(from)).and_then(|(_, source)| {
         let (_, target) = locate(wide(to))?;
-        if fail_if_exists != 0 && fs::symlink_metadata(&target).is_ok() {
+        if fail_if_exists && fs::symlink_metadata(&target).is_ok() {
             return Err(ERROR_FILE_EXISTS);
         }
         let metadata = fs::metadata(&source).map_err(|e| path_error(&e, &source))?;
@@ -1819,8 +1819,43 @@ pub extern "win64" fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists
         fs::copy(&source, &target)
             .map(drop)
             .map_err(|e| path_error(&e, &target))
-    });
-    status(result)
+    })
+}
+
+/// Copies a file; an existing target is replaced unless `fail_if_exists`.
+pub extern "win64" fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: BOOL) -> BOOL {
+    status(copy_file(from, to, fail_if_exists != 0))
+}
+
+/// `COPYFILE2_EXTENDED_PARAMETERS`.
+#[repr(C)]
+pub struct COPYFILE2_EXTENDED_PARAMETERS {
+    pub size: u32,
+    pub flags: u32,
+    pub cancel: *const BOOL,
+    pub progress: *mut c_void,
+    pub context: *mut c_void,
+}
+
+const _: () = assert!(std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() == 32);
+
+/// `CopyFile2`'s one flag honoured: fail if the target exists.
+const COPY_FILE_FAIL_IF_EXISTS: u32 = 1;
+
+/// [`CopyFileW`] with its error as an `HRESULT` (`HRESULT_FROM_WIN32`);
+/// `COPY_FILE_FAIL_IF_EXISTS` is the one flag honoured, and the progress
+/// routine is never called.
+pub extern "win64" fn CopyFile2(
+    existing: *const u16,
+    new: *const u16,
+    params: *const COPYFILE2_EXTENDED_PARAMETERS,
+) -> i32 {
+    // SAFETY: null or the title's parameters.
+    let flags = unsafe { params.as_ref() }.map_or(0, |p| p.flags);
+    match copy_file(existing, new, flags & COPY_FILE_FAIL_IF_EXISTS != 0) {
+        Ok(()) => 0,
+        Err(code) => (0x8007_0000 | (code & 0xFFFF)) as i32,
+    }
 }
 
 /// The full Windows form of a path, against the current directory; nothing
@@ -2422,6 +2457,17 @@ pub extern "win64" fn SetConsoleMode(_handle: HANDLE, _mode: DWORD) -> BOOL {
     fail(ERROR_INVALID_HANDLE, FALSE)
 }
 
+/// No console is attached (a title's standard handles are the host's pipes
+/// or files): `ERROR_INVALID_HANDLE`, always.
+pub extern "win64" fn GetConsoleScreenBufferInfo(_handle: HANDLE, _info: *mut c_void) -> BOOL {
+    fail(ERROR_INVALID_HANDLE, FALSE)
+}
+
+/// No console window: null.
+pub extern "win64" fn GetConsoleWindow() -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 /// UTF-8.
 pub extern "win64" fn GetConsoleOutputCP() -> UINT {
     CP_UTF8
@@ -2703,6 +2749,7 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(MoveFileW),
         hle_export!(MoveFileExW),
         hle_export!(CopyFileW),
+        hle_export!(CopyFile2),
         hle_export!(GetFullPathNameW),
         hle_export!(GetCurrentDirectoryW),
         hle_export!(SetCurrentDirectoryW),
@@ -2726,6 +2773,8 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(WriteConsoleA),
         hle_export!(GetConsoleMode),
         hle_export!(SetConsoleMode),
+        hle_export!(GetConsoleScreenBufferInfo),
+        hle_export!(GetConsoleWindow),
         hle_export!(GetConsoleOutputCP),
         hle_export!(GetConsoleCP),
         hle_export!(GetOverlappedResult),
@@ -3181,6 +3230,20 @@ mod tests {
             TRUE
         );
         assert_eq!(fs::read(dir.join("d")).unwrap(), b"a");
+        let fail_if_exists = COPYFILE2_EXTENDED_PARAMETERS {
+            size: 32,
+            flags: COPY_FILE_FAIL_IF_EXISTS,
+            cancel: std::ptr::null(),
+            progress: std::ptr::null_mut(),
+            context: std::ptr::null_mut(),
+        };
+        let none = std::ptr::null();
+        assert_eq!(CopyFile2(path("d").as_ptr(), path("e").as_ptr(), none), 0);
+        assert_eq!(fs::read(dir.join("e")).unwrap(), b"a");
+        assert_eq!(
+            CopyFile2(path("c").as_ptr(), path("e").as_ptr(), &fail_if_exists),
+            0x8007_0000_u32 as i32 | ERROR_FILE_EXISTS as i32
+        );
 
         let temp = dir.join("temp");
         fs::create_dir(&temp).unwrap();
@@ -3250,7 +3313,20 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_console() {
+        victory_loader::teb::attach_current_thread();
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut info = [0u8; 22];
+        assert_eq!(
+            GetConsoleScreenBufferInfo(out, info.as_mut_ptr().cast()),
+            FALSE
+        );
+        assert_eq!(handles::last_error(), ERROR_INVALID_HANDLE);
+        assert!(GetConsoleWindow().is_null());
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 74);
+        assert_eq!(exports().len(), 77);
     }
 }

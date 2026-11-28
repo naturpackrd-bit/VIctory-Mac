@@ -467,6 +467,436 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+#[cfg(not(windows))]
+use resources::{
+    FindResourceA, FindResourceExW, FindResourceW, FreeResource, LoadResource, LockResource,
+    SizeofResource,
+};
+
+/// Off Windows, where the host has none: resources, read from the mapped
+/// image's resource directory (the loader maps the headers at the base,
+/// so the directory is found through them).
+///
+/// The tree is type, name, language. A language is matched exactly, else
+/// the neutral one (0), else the first entry (Windows tries a longer list:
+/// the thread's, the user's and the system's languages). An `HRSRC` is the
+/// address of the `IMAGE_RESOURCE_DATA_ENTRY`, as on Windows; nothing is
+/// loaded or freed.
+#[cfg(not(windows))]
+mod resources {
+    use std::ffi::{CStr, c_char, c_void};
+
+    use crate::modules::win32::handles::set_last_error;
+    use crate::runtime;
+
+    /// A malformed image or resource tree.
+    const ERROR_INVALID_DATA: u32 = 13;
+    /// The image has no resource directory.
+    const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
+    const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
+    const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
+    const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815;
+    /// `IMAGE_DIRECTORY_ENTRY_RESOURCE`.
+    const RESOURCE_DIRECTORY: usize = 2;
+    /// An entry's high bit: a name that is a string, a target that is a
+    /// directory.
+    const HIGH_BIT: u32 = 0x8000_0000;
+    /// The headers a mapped image has at least.
+    const HEADER_PAGE: usize = 0x1000;
+
+    /// A mapped image: its base and `SizeOfImage`, which every read stays
+    /// within.
+    struct Image {
+        base: usize,
+        size: usize,
+    }
+
+    impl Image {
+        /// The image at `base`, from its headers.
+        fn at(base: usize) -> Result<Image, u32> {
+            let headers = Image {
+                base,
+                size: HEADER_PAGE,
+            };
+            let malformed = ERROR_INVALID_DATA;
+            if base == 0 || headers.u16(0) != Some(0x5A4D) {
+                return Err(malformed);
+            }
+            let pe = headers.u32(0x3C).ok_or(malformed)? as usize;
+            if headers.u32(pe) != Some(0x0000_4550) {
+                return Err(malformed);
+            }
+            let optional = pe + 24;
+            // PE32+ only: an x64 image.
+            if headers.u16(optional) != Some(0x20B) {
+                return Err(malformed);
+            }
+            let size = headers.u32(optional + 56).ok_or(malformed)? as usize;
+            Ok(Image { base, size })
+        }
+
+        fn read<T: Copy>(&self, rva: usize) -> Option<T> {
+            let end = rva.checked_add(size_of::<T>())?;
+            if end > self.size {
+                return None;
+            }
+            // SAFETY: inside the mapped image, checked above.
+            Some(unsafe { ((self.base + rva) as *const T).read_unaligned() })
+        }
+
+        fn u16(&self, rva: usize) -> Option<u16> {
+            self.read(rva)
+        }
+
+        fn u32(&self, rva: usize) -> Option<u32> {
+            self.read(rva)
+        }
+
+        /// The resource directory's RVA.
+        fn resources(&self) -> Result<usize, u32> {
+            let pe = self.u32(0x3C).ok_or(ERROR_INVALID_DATA)? as usize;
+            let optional = pe + 24;
+            let count = self.u32(optional + 108).ok_or(ERROR_INVALID_DATA)? as usize;
+            if count <= RESOURCE_DIRECTORY {
+                return Err(ERROR_RESOURCE_DATA_NOT_FOUND);
+            }
+            let entry = optional + 112 + 8 * RESOURCE_DIRECTORY;
+            let rva = self.u32(entry).ok_or(ERROR_INVALID_DATA)? as usize;
+            let size = self.u32(entry + 4).ok_or(ERROR_INVALID_DATA)?;
+            if rva == 0 || size == 0 {
+                return Err(ERROR_RESOURCE_DATA_NOT_FOUND);
+            }
+            Ok(rva)
+        }
+    }
+
+    /// A resource type or name as the title gives it.
+    enum Key {
+        Id(u16),
+        Name(Vec<u16>),
+    }
+
+    /// A key from a `*const u16`: an integer id below 0x10000
+    /// (`MAKEINTRESOURCE`), `#n` as the id `n`, else a name.
+    fn wide_key(text: *const u16) -> Key {
+        if (text as usize) < 0x1_0000 {
+            return Key::Id(text as usize as u16);
+        }
+        // SAFETY: not an id, so the title's NUL-terminated string.
+        let units = unsafe { crate::modules::ucrt::string::wide_units(text) }.to_vec();
+        let name = String::from_utf16_lossy(&units);
+        match name.strip_prefix('#').and_then(|n| n.parse().ok()) {
+            Some(id) => Key::Id(id),
+            None => Key::Name(units),
+        }
+    }
+
+    /// The upper case of a name, for comparisons that ignore case.
+    fn upper(units: &[u16]) -> String {
+        String::from_utf16_lossy(units).to_uppercase()
+    }
+
+    /// The target of the entry `key` names in the directory at `dir` (an
+    /// offset in the resource tree at `root`); none when there is none.
+    fn find(image: &Image, root: usize, dir: usize, key: &Key) -> Result<Option<u32>, u32> {
+        let malformed = ERROR_INVALID_DATA;
+        let at = root.checked_add(dir).ok_or(malformed)?;
+        let named = image.u16(at + 12).ok_or(malformed)? as usize;
+        let ids = image.u16(at + 14).ok_or(malformed)? as usize;
+        let wanted = match key {
+            Key::Name(units) => Some(upper(units)),
+            Key::Id(_) => None,
+        };
+        // Name entries come first, then id entries.
+        let range = match key {
+            Key::Name(_) => 0..named,
+            Key::Id(_) => named..named + ids,
+        };
+        for index in range {
+            let entry = at + 16 + 8 * index;
+            let name = image.u32(entry).ok_or(malformed)?;
+            let target = image.u32(entry + 4).ok_or(malformed)?;
+            let hit = match (key, &wanted) {
+                (Key::Id(id), _) => name & HIGH_BIT == 0 && name == u32::from(*id),
+                (Key::Name(_), Some(wanted)) => {
+                    if name & HIGH_BIT == 0 {
+                        return Err(malformed);
+                    }
+                    let string = root + (name & !HIGH_BIT) as usize;
+                    let len = image.u16(string).ok_or(malformed)? as usize;
+                    let units = (0..len)
+                        .map(|i| image.u16(string + 2 + 2 * i))
+                        .collect::<Option<Vec<u16>>>()
+                        .ok_or(malformed)?;
+                    upper(&units) == *wanted
+                }
+                (Key::Name(_), None) => false,
+            };
+            if hit {
+                return Ok(Some(target));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The subdirectory an entry's target names; malformed for a leaf.
+    fn subdirectory(target: u32) -> Result<usize, u32> {
+        if target & HIGH_BIT == 0 {
+            return Err(ERROR_INVALID_DATA);
+        }
+        Ok((target & !HIGH_BIT) as usize)
+    }
+
+    /// The data entry's RVA for (type, name, language) in the image at
+    /// `base`, or the error code.
+    fn lookup(base: usize, kind: &Key, name: &Key, language: u16) -> Result<usize, u32> {
+        let image = Image::at(base)?;
+        let root = image.resources()?;
+        let names = find(&image, root, 0, kind)?.ok_or(ERROR_RESOURCE_TYPE_NOT_FOUND)?;
+        let names = subdirectory(names)?;
+        let languages = find(&image, root, names, name)?.ok_or(ERROR_RESOURCE_NAME_NOT_FOUND)?;
+        let languages = subdirectory(languages)?;
+        let mut leaf = find(&image, root, languages, &Key::Id(language))?;
+        if leaf.is_none() {
+            leaf = find(&image, root, languages, &Key::Id(0))?;
+        }
+        if leaf.is_none() {
+            // The first entry, of either kind.
+            let at = root + languages;
+            let count = image.u16(at + 12).ok_or(ERROR_INVALID_DATA)?
+                + image.u16(at + 14).ok_or(ERROR_INVALID_DATA)?;
+            if count > 0 {
+                leaf = Some(image.u32(at + 16 + 4).ok_or(ERROR_INVALID_DATA)?);
+            }
+        }
+        let leaf = leaf.ok_or(ERROR_RESOURCE_LANG_NOT_FOUND)?;
+        if leaf & HIGH_BIT != 0 {
+            return Err(ERROR_INVALID_DATA);
+        }
+        let entry = root + leaf as usize;
+        // The data entry, and the data it names, lie inside the image.
+        let data = image.u32(entry).ok_or(ERROR_INVALID_DATA)? as usize;
+        let size = image.u32(entry + 4).ok_or(ERROR_INVALID_DATA)? as usize;
+        image.u32(entry + 12).ok_or(ERROR_INVALID_DATA)?;
+        if data.checked_add(size).is_none_or(|end| end > image.size) {
+            return Err(ERROR_INVALID_DATA);
+        }
+        Ok(entry)
+    }
+
+    /// The image base a module handle names: null is the title's
+    /// executable.
+    fn base_of(module: *mut c_void) -> usize {
+        if module.is_null() {
+            runtime::main_image().unwrap_or(0)
+        } else {
+            module as usize
+        }
+    }
+
+    /// The resource of that type, name and language: its data entry's
+    /// address, or null with the error (`ERROR_RESOURCE_*_NOT_FOUND`,
+    /// `ERROR_INVALID_DATA` for a malformed tree).
+    pub extern "win64" fn FindResourceExW(
+        module: *mut c_void,
+        kind: *const u16,
+        name: *const u16,
+        language: u16,
+    ) -> *mut c_void {
+        let base = base_of(module);
+        match lookup(base, &wide_key(kind), &wide_key(name), language) {
+            Ok(entry) => (base + entry) as *mut c_void,
+            Err(code) => {
+                set_last_error(code);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// [`FindResourceExW`] in the neutral language (names first, then
+    /// the type, as Windows orders them).
+    pub extern "win64" fn FindResourceW(
+        module: *mut c_void,
+        name: *const u16,
+        kind: *const u16,
+    ) -> *mut c_void {
+        FindResourceExW(module, kind, name, 0)
+    }
+
+    /// An ANSI name as a wide one, kept alive by `storage`; ids pass as
+    /// they are.
+    fn widen(text: *const c_char, storage: &mut Vec<u16>) -> *const u16 {
+        if (text as usize) < 0x1_0000 {
+            return text.cast();
+        }
+        // SAFETY: not an id, so the title's NUL-terminated string.
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        *storage = text.encode_utf16().chain([0]).collect();
+        storage.as_ptr()
+    }
+
+    /// See [`FindResourceW`]; the names in ANSI (UTF-8 here).
+    pub extern "win64" fn FindResourceA(
+        module: *mut c_void,
+        name: *const c_char,
+        kind: *const c_char,
+    ) -> *mut c_void {
+        let (mut name_units, mut kind_units) = (Vec::new(), Vec::new());
+        let name = widen(name, &mut name_units);
+        let kind = widen(kind, &mut kind_units);
+        FindResourceExW(module, kind, name, 0)
+    }
+
+    /// The resource's data: the image base plus the entry's `OffsetToData`
+    /// (nothing is loaded: the image is mapped).
+    pub extern "win64" fn LoadResource(module: *mut c_void, resource: *mut c_void) -> *mut c_void {
+        let base = base_of(module);
+        let entry = (resource as usize).wrapping_sub(base);
+        let data = Image::at(base)
+            .ok()
+            .and_then(|image| image.u32(entry).zip(image.u32(entry + 4)));
+        match data {
+            Some((offset, _)) if !resource.is_null() => (base + offset as usize) as *mut c_void,
+            _ => {
+                set_last_error(ERROR_INVALID_DATA);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// The data's address, which [`LoadResource`] gave.
+    pub extern "win64" fn LockResource(data: *mut c_void) -> *mut c_void {
+        data
+    }
+
+    /// The resource's size in bytes; 0 for one that is not.
+    pub extern "win64" fn SizeofResource(module: *mut c_void, resource: *mut c_void) -> u32 {
+        let base = base_of(module);
+        let entry = (resource as usize).wrapping_sub(base);
+        let size = Image::at(base).ok().and_then(|image| image.u32(entry + 4));
+        match size {
+            Some(size) if !resource.is_null() => size,
+            _ => {
+                set_last_error(ERROR_INVALID_DATA);
+                0
+            }
+        }
+    }
+
+    /// Nothing to free: FALSE, as Windows answers.
+    pub extern "win64" fn FreeResource(_data: *mut c_void) -> i32 {
+        0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::modules::win32::handles::last_error;
+
+        fn put(image: &mut [u8], at: usize, bytes: &[u8]) {
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+
+        fn put32(image: &mut [u8], at: usize, value: u32) {
+            put(image, at, &value.to_le_bytes());
+        }
+
+        fn put16(image: &mut [u8], at: usize, value: u16) {
+            put(image, at, &value.to_le_bytes());
+        }
+
+        /// An image of 8 KiB with headers and one resource tree at 0x1000:
+        /// type 10, names "DATA" and 1 (the same language directory),
+        /// language 0x409, the 5 bytes "hello" at 0x1100.
+        fn image() -> Vec<u64> {
+            let mut bytes = vec![0u8; 0x2000];
+            let image = bytes.as_mut_slice();
+            put(image, 0, b"MZ");
+            put32(image, 0x3C, 0x40);
+            put(image, 0x40, b"PE\0\0");
+            put16(image, 0x44, 0x8664);
+            put16(image, 0x44 + 16, 240);
+            let optional = 0x58;
+            put16(image, optional, 0x20B);
+            put32(image, optional + 56, 0x2000);
+            put32(image, optional + 108, 16);
+            put32(image, optional + 112 + 16, 0x1000);
+            put32(image, optional + 112 + 20, 0x200);
+            let root = 0x1000;
+            // The types: one id entry, 10, to the names at 0x18.
+            put16(image, root + 14, 1);
+            put32(image, root + 16, 10);
+            put32(image, root + 20, HIGH_BIT | 0x18);
+            // The names: "DATA" (its string at 0x80) and 1.
+            put16(image, root + 0x18 + 12, 1);
+            put16(image, root + 0x18 + 14, 1);
+            put32(image, root + 0x28, HIGH_BIT | 0x80);
+            put32(image, root + 0x2C, HIGH_BIT | 0x38);
+            put32(image, root + 0x30, 1);
+            put32(image, root + 0x34, HIGH_BIT | 0x38);
+            // The languages: 0x409, to the data entry at 0x58.
+            put16(image, root + 0x38 + 14, 1);
+            put32(image, root + 0x48, 0x409);
+            put32(image, root + 0x4C, 0x58);
+            put32(image, root + 0x58, 0x1100);
+            put32(image, root + 0x5C, 5);
+            put16(image, root + 0x80, 4);
+            for (i, unit) in "DATA".encode_utf16().enumerate() {
+                put16(image, root + 0x82 + 2 * i, unit);
+            }
+            put(image, 0x1100, b"hello");
+            // In 8-byte words, aligned as the loader's mapping is.
+            bytes
+                .chunks(8)
+                .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+                .collect()
+        }
+
+        fn id(value: usize) -> *const u16 {
+            value as *const u16
+        }
+
+        #[test]
+        fn resources_are_found_by_type_name_and_language() {
+            victory_loader::teb::attach_current_thread();
+            let image = image();
+            let base = image.as_ptr() as usize;
+            let module = base as *mut c_void;
+            let found = FindResourceExW(module, id(10), id(1), 0x409);
+            assert_eq!(found as usize, base + 0x1058);
+            assert_eq!(SizeofResource(module, found), 5);
+            let data = LoadResource(module, found);
+            assert_eq!(data as usize, base + 0x1100);
+            assert_eq!(LockResource(data), data);
+            // SAFETY: 5 bytes inside `image`.
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), 5) };
+            assert_eq!(bytes, b"hello");
+            assert_eq!(FreeResource(data), 0);
+
+            assert!(FindResourceExW(module, id(10), id(2), 0x409).is_null());
+            assert_eq!(last_error(), ERROR_RESOURCE_NAME_NOT_FOUND);
+            assert!(FindResourceExW(module, id(11), id(1), 0x409).is_null());
+            assert_eq!(last_error(), ERROR_RESOURCE_TYPE_NOT_FOUND);
+            // No 0x407 and no neutral entry: the first.
+            assert_eq!(FindResourceExW(module, id(10), id(1), 0x407), found);
+
+            let name: Vec<u16> = "data".encode_utf16().chain([0]).collect();
+            assert_eq!(FindResourceW(module, name.as_ptr(), id(10)), found);
+            let ansi = FindResourceA(module, c"Data".as_ptr(), 10 as *const c_char);
+            assert_eq!(ansi, found);
+            let numbered = FindResourceA(module, c"#1".as_ptr(), c"#10".as_ptr());
+            assert_eq!(numbered, found);
+
+            let mut broken = image.clone();
+            // The type entry's target is past the image.
+            broken[0x1014 / 8] = u64::from(HIGH_BIT | 0x7000) << 32 | 10;
+            let module = broken.as_ptr() as *mut c_void;
+            assert!(FindResourceExW(module, id(10), id(1), 0x409).is_null());
+            assert_eq!(last_error(), ERROR_INVALID_DATA);
+        }
+    }
+}
+
 /// The title's argument list: the program, then what was given after `--`.
 /// The host's own would be ours (`victory run <exe> ...`), and the title
 /// looks at fixed places in it (`-skipToIIS` only as the first argument).
@@ -601,6 +1031,20 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetModuleHandleExW),
             #[cfg(not(windows))]
             hle_export!(GetModuleHandleExA),
+            #[cfg(not(windows))]
+            hle_export!(FindResourceExW),
+            #[cfg(not(windows))]
+            hle_export!(FindResourceW),
+            #[cfg(not(windows))]
+            hle_export!(FindResourceA),
+            #[cfg(not(windows))]
+            hle_export!(LoadResource),
+            #[cfg(not(windows))]
+            hle_export!(LockResource),
+            #[cfg(not(windows))]
+            hle_export!(SizeofResource),
+            #[cfg(not(windows))]
+            hle_export!(FreeResource),
         ],
     }
 }

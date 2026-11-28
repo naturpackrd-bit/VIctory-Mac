@@ -18,8 +18,9 @@ use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::ffi::{c_char, c_void};
 use std::hash::BuildHasher;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 
 use super::runtime::{
     EINVAL, ENOENT, ENOMEM, ERANGE, environment, environment_entries, leak_list, leak_narrow,
@@ -32,14 +33,68 @@ use crate::{HleExport, hle_export};
 static C_NAME: [u8; 2] = *b"C\0";
 static C_WIDE_NAME: [u16; 2] = [b'C' as u16, 0];
 
-/// The current locale's name, whatever was asked: "C".
+/// The current locale's name, whatever was asked: "C". Taken under the
+/// locale lock, as the UCRT's.
 pub extern "win64" fn setlocale(_category: i32, _locale: *const c_char) -> *mut c_char {
-    C_NAME.as_ptr().cast_mut().cast()
+    _lock_locales();
+    let name = C_NAME.as_ptr().cast_mut().cast();
+    _unlock_locales();
+    name
 }
 
 /// See [`setlocale`].
 pub extern "win64" fn _wsetlocale(_category: i32, _locale: *const u16) -> *mut u16 {
-    C_WIDE_NAME.as_ptr().cast_mut()
+    _lock_locales();
+    let name = C_WIDE_NAME.as_ptr().cast_mut();
+    _unlock_locales();
+    name
+}
+
+/// The locale lock's owner and how many times it took the lock.
+struct LocaleLock {
+    owner: Option<ThreadId>,
+    count: usize,
+}
+
+/// The process's locale lock (recursive), and the condition its waiters
+/// park on.
+static LOCALES: (Mutex<LocaleLock>, Condvar) = (
+    Mutex::new(LocaleLock {
+        owner: None,
+        count: 0,
+    }),
+    Condvar::new(),
+);
+
+/// Takes the process's locale lock; the thread holding it may take it
+/// again.
+pub extern "win64" fn _lock_locales() {
+    let me = std::thread::current().id();
+    let mut state = lock(&LOCALES.0);
+    while state.count != 0 && state.owner != Some(me) {
+        state = LOCALES
+            .1
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    state.owner = Some(me);
+    state.count += 1;
+}
+
+/// Gives back one taking of the locale lock (nothing on a thread that does
+/// not hold it).
+pub extern "win64" fn _unlock_locales() {
+    let me = std::thread::current().id();
+    let mut state = lock(&LOCALES.0);
+    if state.owner != Some(me) || state.count == 0 {
+        return;
+    }
+    state.count -= 1;
+    if state.count == 0 {
+        state.owner = None;
+        drop(state);
+        LOCALES.1.notify_all();
+    }
 }
 
 thread_local! {
@@ -235,6 +290,10 @@ fn put(name: &str, value: &str) -> i32 {
         }
     }
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    // The process's environment block too, as the UCRT sets it (removing a
+    // variable it does not have changes nothing).
+    let value = (!value.is_empty()).then_some(value);
+    let _ = crate::modules::win32::process::set_environment_variable(name, value);
     0
 }
 
@@ -845,6 +904,8 @@ pub(crate) fn exports() -> Vec<HleExport> {
     vec![
         hle_export!(setlocale),
         hle_export!(_wsetlocale),
+        hle_export!(_lock_locales),
+        hle_export!(_unlock_locales),
         hle_export!(_configthreadlocale),
         hle_export!(localeconv),
         hle_export!(_create_locale),
@@ -1064,7 +1125,33 @@ mod tests {
     }
 
     #[test]
+    fn the_locale_lock_is_recursive_and_exclusive() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        _lock_locales();
+        _lock_locales();
+        setlocale(0, std::ptr::null());
+        _unlock_locales();
+        let taken = Arc::new(AtomicBool::new(false));
+        let other = {
+            let taken = taken.clone();
+            std::thread::spawn(move || {
+                _lock_locales();
+                taken.store(true, Ordering::SeqCst);
+                _unlock_locales();
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!taken.load(Ordering::SeqCst), "the lock is still held once");
+        _unlock_locales();
+        other.join().unwrap();
+        assert!(taken.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 50);
+        assert_eq!(exports().len(), 52);
     }
 }

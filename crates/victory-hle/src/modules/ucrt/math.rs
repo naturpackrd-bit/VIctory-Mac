@@ -688,6 +688,11 @@ pub extern "win64" fn _dsign(x: f64) -> i32 {
     i32::from(x.is_sign_negative())
 }
 
+/// The sign bit of a long double, which is a double on x64.
+pub extern "win64" fn _ldsign(x: f64) -> i32 {
+    _dsign(x)
+}
+
 /// The sign bit of a float.
 pub extern "win64" fn _fdsign(x: f32) -> i32 {
     i32::from(x.is_sign_negative())
@@ -1009,6 +1014,7 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(_dclass),
         hle_export!(_fdclass),
         hle_export!(_dsign),
+        hle_export!(_ldsign),
         hle_export!(_fdsign),
         hle_export!(_dtest),
         hle_export!(_fdtest),
@@ -1170,7 +1176,14 @@ mod tests {
     }
 
     #[test]
+    fn long_double_signs_are_double_signs() {
+        assert_eq!(_ldsign(-1.5), 1);
+        assert_eq!(_ldsign(1.5), 0);
+        assert_eq!(_ldsign(-0.0), 1);
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 153);
+        assert_eq!(exports().len(), 154);
     }
 }

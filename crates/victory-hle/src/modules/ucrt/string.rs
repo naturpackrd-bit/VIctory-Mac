@@ -2176,6 +2176,25 @@ unsafe fn one_wide(s: *const c_char, n: usize) -> Result<(u16, usize), ()> {
     }
 }
 
+/// The wide character of a single-byte one: itself for ASCII, `WEOF` for
+/// `EOF` and for any other byte (the "C" locale is ASCII-only here).
+pub extern "win64" fn btowc(c: i32) -> u16 {
+    const WEOF: u16 = 0xFFFF;
+    match c {
+        0..=0x7F => c as u16,
+        _ => WEOF,
+    }
+}
+
+/// The length of `s`, up to `count` (`strnlen`; the STL's name for it).
+pub extern "win64" fn __strncnt(s: *const c_char, count: usize) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    // SAFETY: the title's string, read up to its NUL or `count` bytes.
+    unsafe { nlen(s.cast::<u8>(), count) }
+}
+
 /// The wide character of the multibyte one at `s`; its length.
 pub extern "win64" fn mbtowc(dst: *mut u16, s: *const c_char, n: usize) -> i32 {
     if s.is_null() {
@@ -2584,6 +2603,8 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(_mbstowcs_s_l),
         hle_export!(_wcstombs_s_l),
         hle_export!(mbtowc),
+        hle_export!(btowc),
+        hle_export!(__strncnt),
         hle_export!(wctomb),
         hle_export!(wctomb_s),
         hle_export!(mblen),
@@ -3046,7 +3067,20 @@ mod tests {
     }
 
     #[test]
+    fn single_bytes_widen_and_counts_stop() {
+        assert_eq!(btowc(-1), 0xFFFF);
+        assert_eq!(btowc(0), 0);
+        assert_eq!(btowc(i32::from(b'A')), u16::from(b'A'));
+        assert_eq!(btowc(0x7F), 0x7F);
+        assert_eq!(btowc(0x80), 0xFFFF);
+        assert_eq!(btowc(0xE9), 0xFFFF);
+        assert_eq!(__strncnt(c"hello".as_ptr(), 3), 3);
+        assert_eq!(__strncnt(c"hello".as_ptr(), 10), 5);
+        assert_eq!(__strncnt(c"".as_ptr(), 10), 0);
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 192);
+        assert_eq!(exports().len(), 194);
     }
 }

@@ -116,6 +116,16 @@ pub extern "win64" fn calloc(count: usize, size: usize) -> *mut c_void {
     }
 }
 
+/// The heap's own `calloc` (what `calloc` calls in the UCRT).
+pub extern "win64" fn _calloc_base(count: usize, size: usize) -> *mut c_void {
+    calloc(count, size)
+}
+
+/// The heap's own `free`.
+pub extern "win64" fn _free_base(block: *mut c_void) {
+    free(block);
+}
+
 /// Gives back a block from [`malloc`]; nothing for null.
 pub extern "win64" fn free(block: *mut c_void) {
     if block.is_null() {
@@ -395,6 +405,8 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(calloc),
         hle_export!(realloc),
         hle_export!(free),
+        hle_export!(_calloc_base),
+        hle_export!(_free_base),
         hle_export!(_msize),
         hle_export!(_expand),
         hle_export!(_recalloc),
@@ -492,7 +504,21 @@ mod tests {
     }
 
     #[test]
+    fn the_base_functions_are_calloc_and_free() {
+        let block = _calloc_base(4, 8).cast::<u8>();
+        assert!(!block.is_null());
+        // SAFETY: a fresh zeroed block of 32 bytes.
+        assert!(
+            unsafe { std::slice::from_raw_parts(block, 32) }
+                .iter()
+                .all(|b| *b == 0)
+        );
+        _free_base(block.cast());
+        assert!(_calloc_base(usize::MAX, 2).is_null());
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 18);
+        assert_eq!(exports().len(), 20);
     }
 }

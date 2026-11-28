@@ -268,6 +268,17 @@ pub fn set_default_stack_size(bytes: usize) {
     DEFAULT_STACK_SIZE.store(bytes, Ordering::Relaxed);
 }
 
+/// The stack a thread created with 0 gets, in bytes (the reservation in
+/// whole granules and one more for our own frames, as [`CreateThread`]
+/// sizes it): for the threads of ours that run title code.
+pub(crate) fn default_stack_size() -> usize {
+    let reserve = DEFAULT_STACK_SIZE.load(Ordering::Relaxed);
+    reserve
+        .checked_next_multiple_of(STACK_GRANULE)
+        .and_then(|s| s.checked_add(STACK_GRANULE))
+        .unwrap_or(reserve)
+}
+
 /// Calls `start(parameter)` with the Win64 convention; saves the registers a
 /// return needs in `jump` (rbx, rbp, r12..r15, rsp after this returns, this
 /// call's return address), so that [`exit_to`] can return from here later.
@@ -492,9 +503,43 @@ pub extern "win64" fn CreateRemoteThread(
     flags: DWORD,
     thread_id: *mut DWORD,
 ) -> HANDLE {
-    if process as usize != INVALID_HANDLE_VALUE {
+    if !is_this_process(process) {
         set_last_error(ERROR_INVALID_HANDLE);
         return std::ptr::null_mut();
+    }
+    CreateThread(attributes, stack_size, start, parameter, flags, thread_id)
+}
+
+/// Whether a process handle names this process: `GetCurrentProcess()`'s
+/// pseudo-handle, the only one [`CreateRemoteThread`] takes.
+fn is_this_process(process: HANDLE) -> bool {
+    process as usize == INVALID_HANDLE_VALUE
+}
+
+/// [`CreateRemoteThread`] with an attribute list, which is ignored (a
+/// warning once when there is one); another process than this one is
+/// `ERROR_ACCESS_DENIED`.
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn CreateRemoteThreadEx(
+    process: HANDLE,
+    attributes: *mut c_void,
+    stack_size: SIZE_T,
+    start: *mut c_void,
+    parameter: *mut c_void,
+    flags: DWORD,
+    attribute_list: *mut c_void,
+    thread_id: *mut DWORD,
+) -> HANDLE {
+    if !is_this_process(process) {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return std::ptr::null_mut();
+    }
+    if !attribute_list.is_null() {
+        static IGNORED: Once = Once::new();
+        warn_once(
+            &IGNORED,
+            "CreateRemoteThreadEx: the attribute list is ignored",
+        );
     }
     CreateThread(attributes, stack_size, start, parameter, flags, thread_id)
 }
@@ -1166,6 +1211,7 @@ pub(crate) fn exports() -> Vec<HleExport> {
     vec![
         hle_export!(CreateThread),
         hle_export!(CreateRemoteThread),
+        hle_export!(CreateRemoteThreadEx),
         hle_export!(ExitThread),
         hle_export!(GetExitCodeThread),
         hle_export!(GetThreadId),
@@ -1556,6 +1602,6 @@ mod tests {
 
     #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 39);
+        assert_eq!(exports().len(), 40);
     }
 }

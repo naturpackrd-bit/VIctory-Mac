@@ -55,32 +55,20 @@ fn is_legacy_prefix(byte: u8) -> bool {
     )
 }
 
-/// Every `gs:[disp32]` access in `code`, in order. An access with another
-/// legacy prefix, before `gs` or after it (`mov word gs:[d], ax`, `lock inc
-/// gs:[d]`), is [`GsAccess::Other`], starting at its first prefix: a form
-/// the loader does not patch, and names.
+/// Every `gs:[disp32]` access in `code`, in order, each starting at its
+/// `65`. An access with another legacy prefix after `gs` (`mov word
+/// gs:[d], ax`, `lock inc gs:[d]`) is [`GsAccess::Other`]: a form the
+/// loader does not patch, and names. A prefix-looking byte before the `65`
+/// is the previous instruction's (an immediate, a short jump's offset; a
+/// byte match cannot tell, and compilers emit no `66`/`rep` TEB access):
+/// the Windows loader's byte match takes the site from the `65` too.
 pub fn gs_sites(code: &[u8]) -> Vec<GsSite> {
     let mut sites = Vec::new();
     let mut i = 0;
-    // Where the last site ended: prefixes before a site are looked for
-    // after it only.
-    let mut floor = 0;
     while i < code.len() {
         match gs_site(&code[i..], i) {
-            Some(mut site) => {
+            Some(site) => {
                 i += usize::from(site.len);
-                let prefixes = code[floor..site.offset]
-                    .iter()
-                    .rev()
-                    .take_while(|&&b| is_legacy_prefix(b))
-                    .count()
-                    .min(14);
-                if prefixes > 0 {
-                    site.offset -= prefixes;
-                    site.len += prefixes as u8;
-                    site.access = as_other(site.access);
-                }
-                floor = i;
                 sites.push(site);
             }
             None => i += 1,
@@ -199,15 +187,9 @@ mod tests {
     }
 
     #[test]
-    fn prefixed_forms_are_reported_from_their_first_prefix() {
+    fn prefixed_forms_after_gs_are_reported_as_other_instructions() {
         // mov word ptr gs:[0x68], ax: the operand size after gs
         let s = one(&[0x65, 0x66, 0x89, 0x04, 0x25, 0x68, 0, 0, 0]);
-        assert_eq!(
-            (s.offset, s.access, s.disp),
-            (0, GsAccess::Other(0x89), 0x68)
-        );
-        // ... and before it: not a 32-bit store at the 65
-        let s = one(&[0x66, 0x65, 0x89, 0x04, 0x25, 0x68, 0, 0, 0]);
         assert_eq!(
             (s.offset, s.access, s.disp),
             (0, GsAccess::Other(0x89), 0x68)
@@ -215,21 +197,41 @@ mod tests {
         // mov ax, gs:[0x58], with REX after the prefix
         let s = one(&[0x65, 0x66, 0x44, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]);
         assert_eq!((s.access, s.reg, s.disp), (GsAccess::Other(0x8B), 8, 0x58));
-        // lock inc dword ptr gs:[0x10], either order
+        // lock inc dword ptr gs:[0x10]
         let s = one(&[0x65, 0xF0, 0xFF, 0x04, 0x25, 0x10, 0, 0, 0]);
         assert_eq!((s.access, s.reg, s.disp), (GsAccess::Other(0xFF), 0, 0x10));
-        let s = one(&[0xF0, 0x65, 0xFF, 0x04, 0x25, 0x10, 0, 0, 0]);
-        assert_eq!((s.access, s.reg, s.disp), (GsAccess::Other(0xFF), 0, 0x10));
-        // rep and two prefixes before gs
-        let s = one(&[0xF3, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]);
-        assert_eq!(s.access, GsAccess::Other(0x8B));
-        let s = one(&[0x67, 0x66, 0x65, 0x89, 0x04, 0x25, 0x68, 0, 0, 0]);
-        assert_eq!((s.offset, s.access), (0, GsAccess::Other(0x89)));
-        // In a stream: the prefix before is the site's, nothing before it.
-        let code = [0x90, 0x66, 0x65, 0x89, 0x04, 0x25, 0x68, 0, 0, 0, 0xC3];
+    }
+
+    /// A title's executable had 450 loads whose previous instruction ended
+    /// in a byte that is also a legacy prefix (`jne +0x2E`, `cmp al, 0x66`):
+    /// the site is the `65`'s, an ordinary access.
+    #[test]
+    fn a_prefix_looking_byte_before_gs_is_the_previous_instructions() {
+        let after = |bytes: &[u8]| {
+            let sites = gs_sites(bytes);
+            assert_eq!(sites.len(), 1, "{bytes:02x?}: {sites:?}");
+            assert_eq!(usize::from(sites[0].len), bytes.len() - 1);
+            sites[0]
+        };
+        let s = after(&[0x66, 0x65, 0x89, 0x04, 0x25, 0x68, 0, 0, 0]);
+        assert_eq!(
+            (s.offset, s.len, s.access, s.disp),
+            (1, 8, GsAccess::Store32, 0x68)
+        );
+        let s = after(&[0xF3, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]);
+        assert_eq!((s.offset, s.len, s.access), (1, 9, GsAccess::Load64));
+        let s = after(&[0x2E, 0x65, 0x4C, 0x8B, 0x1C, 0x25, 0x10, 0, 0, 0]);
+        assert_eq!((s.offset, s.access, s.reg), (1, GsAccess::Load64, 11));
+        // In a stream, after a short jump whose offset is 0x2E.
+        let code = [
+            0x75, 0x2E, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0, 0xC3,
+        ];
         let sites = gs_sites(&code);
         assert_eq!(sites.len(), 1);
-        assert_eq!((sites[0].offset, sites[0].len), (1, 9));
+        assert_eq!(
+            (sites[0].offset, sites[0].len, sites[0].access),
+            (2, 9, GsAccess::Load64)
+        );
     }
 
     #[test]
