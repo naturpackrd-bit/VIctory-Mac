@@ -21,10 +21,10 @@
 //! of newer STLs write the mutex type there, or zeros) gets its state on
 //! first use, with that type.
 //!
-//! Limits (what waits for the census of the title's 113 imports):
-//! - `locale`, `ios_base`, `basic_streambuf`, `basic_ostream` and the
-//!   facets, whose object layouts the title's inline code depends on, and
-//!   `locale::_Getgloballocale`.
+//! The iostream and locale classes the title imports are `msvcp_io`'s,
+//! listed here.
+//!
+//! Limits:
 //! - Our exception objects' vtables have no complete object locator (the
 //!   slot before them is 0): `typeid` and `dynamic_cast` of them do not
 //!   work.
@@ -914,14 +914,14 @@ extern "win64" fn lockit_dtor_this(this: *mut i32) {
 }
 
 /// `_Lockit::_Lockit_ctor(int)`: the lock of `kind` taken.
-extern "win64" fn lockit_ctor_kind(kind: i32) {
+pub(crate) extern "win64" fn lockit_ctor_kind(kind: i32) {
     if let Some(l) = lockit(kind) {
         l.lock();
     }
 }
 
 /// `_Lockit::_Lockit_dtor(int)`: released.
-extern "win64" fn lockit_dtor_kind(kind: i32) {
+pub(crate) extern "win64" fn lockit_dtor_kind(kind: i32) {
     if let Some(l) = lockit(kind) {
         l.unlock();
     }
@@ -1001,6 +1001,8 @@ pub(crate) enum Kind {
     BadTypeid,
     BadWeakPtr,
     BadException,
+    /// `ios_base::failure` (`msvcp_io`).
+    Failure,
 }
 
 struct Class {
@@ -1020,7 +1022,7 @@ const fn class(name: &'static str, parent: Option<Kind>, size: i32) -> Class {
     }
 }
 
-const CLASS_COUNT: usize = 18;
+const CLASS_COUNT: usize = 19;
 
 /// Each class: its decorated name, its base and its size.
 const CLASSES: [Class; CLASS_COUNT] = [
@@ -1047,6 +1049,7 @@ const CLASSES: [Class; CLASS_COUNT] = [
     class(".?AVbad_typeid@std@@", Some(Kind::Exception), 24),
     class(".?AVbad_weak_ptr@std@@", Some(Kind::Exception), 24),
     class(".?AVbad_exception@std@@", Some(Kind::Exception), 24),
+    class(".?AVfailure@ios_base@std@@", Some(Kind::SystemError), 40),
 ];
 
 /// The scalar deleting destructor of a vtable: (`this`, flags).
@@ -1153,6 +1156,7 @@ const COPIES: [CopyCtor; CLASS_COUNT] = [
     copy_object::<15>,
     copy_object::<16>,
     copy_object::<17>,
+    copy_object::<18>,
 ];
 
 /// A `TypeDescriptor` with its name (the longest is 31 characters).
@@ -1201,7 +1205,7 @@ fn make_rtti() -> Rtti {
         ptr::from_ref(ct) as usize
     });
     let infos = std::array::from_fn(|k| {
-        let mut types = [ptr::null(); 4];
+        let mut types = [ptr::null(); cxx::ABS_TYPES];
         let mut count = 0;
         let mut at = Some(k);
         while let Some(c) = at {
@@ -1649,6 +1653,7 @@ fn read_string(s: &MsvcString) -> Vec<u8> {
 /// `error_category`'s `_Addr` values of the STL's categories.
 const FUTURE_ADDR: usize = 1;
 const GENERIC_ADDR: usize = 3;
+const IOSTREAM_ADDR: usize = 5;
 const SYSTEM_ADDR: usize = 7;
 
 /// MSVC's `error_category` vtable: the destructor, `name`, `message`,
@@ -1697,6 +1702,7 @@ const fn category_vtable(
 static GENERIC_VTABLE: CategoryVtable = category_vtable(generic_name);
 static SYSTEM_VTABLE: CategoryVtable = category_vtable(system_name);
 static FUTURE_VTABLE: CategoryVtable = category_vtable(future_name);
+static IOSTREAM_VTABLE: CategoryVtable = category_vtable(iostream_name);
 
 static GENERIC_CATEGORY: Category = Category {
     vftable: (&raw const GENERIC_VTABLE.dtor).cast(),
@@ -1709,6 +1715,10 @@ static SYSTEM_CATEGORY: Category = Category {
 static FUTURE_CATEGORY: Category = Category {
     vftable: (&raw const FUTURE_VTABLE.dtor).cast(),
     addr: FUTURE_ADDR,
+};
+static IOSTREAM_CATEGORY: Category = Category {
+    vftable: (&raw const IOSTREAM_VTABLE.dtor).cast(),
+    addr: IOSTREAM_ADDR,
 };
 
 fn generic() -> *const c_void {
@@ -1748,12 +1758,21 @@ unsafe extern "win64" fn future_name(_this: *const c_void) -> *const c_char {
     c"future".as_ptr()
 }
 
+unsafe extern "win64" fn iostream_name(_this: *const c_void) -> *const c_char {
+    c"iostream".as_ptr()
+}
+
+/// `io_errc::stream`.
+const IO_ERRC_STREAM: i32 = 1;
+
 /// The message of `value` in the category of `_Addr` `addr`: the generic
 /// one's `_Syserror_map`, the system one's `_Winerror_message`, the future
-/// one's `future_errc` text (else `_Syserror_map`).
+/// one's `future_errc` text (else `_Syserror_map`), the iostream one's
+/// "iostream stream error" for `io_errc::stream` (else `_Syserror_map`).
 fn category_message(addr: usize, value: i32) -> String {
     match addr {
         SYSTEM_ADDR => winerror_text(value as u32),
+        IOSTREAM_ADDR if value == IO_ERRC_STREAM => "iostream stream error".to_owned(),
         FUTURE_ADDR => future_text(value).map_or_else(
             || syserror_text(value).to_owned(),
             |t| t.to_string_lossy().into_owned(),
@@ -1841,6 +1860,33 @@ pub extern "win64" fn system_category() -> *const c_void {
 /// `std::future_category()`.
 pub extern "win64" fn future_category() -> *const c_void {
     future()
+}
+
+/// `std::iostream_category()` (not an export of ours: `msvcp_io`'s
+/// `ios_base::failure` names it).
+pub(crate) fn iostream_category() -> *const c_void {
+    (&raw const IOSTREAM_CATEGORY).cast()
+}
+
+/// An `ios_base::failure` as `ios_base::clear` throws it:
+/// `failure(message)`, a `system_error` of `io_errc::stream` in the iostream
+/// category, whose `what` is `message` and the category's text
+/// (`_System_error::_Makestr`: "<message>: iostream stream error").
+pub(crate) fn make_failure(message: &str) -> (Object, *const ThrowInfoAbs) {
+    let text = format!(
+        "{message}: {}",
+        category_message(IOSTREAM_ADDR, IO_ERRC_STREAM)
+    );
+    let (mut object, info) = make_text(Kind::Failure, &text);
+    // SAFETY: a `failure`'s room (a `system_error`'s).
+    unsafe {
+        object.code().write(ErrorCode {
+            value: IO_ERRC_STREAM,
+            pad: 0,
+            category: iostream_category(),
+        });
+    }
+    (object, info)
 }
 
 /// The `strerror` text of an `errno` value; "unknown error" past the table.
@@ -2964,6 +3010,7 @@ fn exports() -> Vec<HleExport> {
         _Stofx,
         _Stoldx,
     ]);
+    exports.extend(super::msvcp_io::exports());
     exports
 }
 
@@ -3682,6 +3729,6 @@ mod tests {
 
     #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 119);
+        assert_eq!(exports().len(), 119 + 93);
     }
 }

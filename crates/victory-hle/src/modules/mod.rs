@@ -26,6 +26,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(not(windows))]
 pub mod msvcp;
+#[cfg(not(windows))]
+pub mod msvcp_io;
 pub mod net;
 pub mod rpcrt4;
 pub mod speech;

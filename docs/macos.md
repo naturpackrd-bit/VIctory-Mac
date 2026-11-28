@@ -333,12 +333,20 @@ the milestone that replaces it.
   `_invalid_parameter_noinfo_noreturn` are `kernel.rs`'s and are served
   under `api-ms-win-crt-runtime-*` only, not `ucrtbase.dll`. Nothing of it
   has run on macOS or under a title. M2b/M2c.
-- `victory-hle/src/modules/msvcp.rs` (MSVCP140 off Windows): only the
-  C-level surface; the `locale`, `_Locimp`, `ios_base`, `basic_streambuf`,
-  `basic_ostream` and facet classes (and so `_Getgloballocale`, `cout`, the
-  `ctype<char>` and `codecvt` facets) wait for the names the census of
-  your dump gives, as do newer exports such as `_Thrd_sleep_for` and
-  `__std_system_error_allocate_message`. The locale helpers know the "C"
+- `victory-hle/src/modules/msvcp.rs` and `msvcp_io.rs` (MSVCP140 off
+  Windows): the C-level surface, and (`msvcp_io.rs`, 93 exports) the
+  `ios_base`, `basic_ios`, `basic_streambuf`, `basic_istream`,
+  `basic_ostream`, `basic_iostream`, `locale`, `_Locimp`, `_Locinfo`,
+  `codecvt<char>` and `ctype<wchar_t>` classes the title's executable
+  imports, with MSVC's object layouts and vtable orders reproduced from
+  memory of the STL headers (`_Stdstr` first in `ios_base`, no lock in
+  `basic_streambuf`, the vtordisp before the virtual `basic_ios` base, the
+  reverse order of overloaded virtuals): confidence 70 to 85 percent per
+  decision, nothing of it run by MSVC-compiled code. This is the FALLBACK:
+  a package that ships Microsoft's own `msvcp140.dll` beside the executable
+  (the user's does) maps that DLL instead (`--prefer`, decided 2026-11-28),
+  and these classes serve only a package without it. The game's other
+  DLLs import 40 more names from MSVCP140 that neither has yet. The locale helpers know the "C"
   locale alone (code page 1252 read as Latin-1; `_Getwctype`'s digit and
   hex classes are ASCII); `_Gettnames` and `_W_Gettnames` return null (the
   UCRT's `__lc_time_data` layout is not written here); `_Winerror_message`

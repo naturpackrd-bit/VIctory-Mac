@@ -155,12 +155,15 @@ pub(crate) struct ThrowInfoAbs {
     pub catchable_types: *const CatchableTypeArrayAbs,
 }
 
+/// The most catchable types a [`CatchableTypeArrayAbs`] holds.
+pub(crate) const ABS_TYPES: usize = 8;
+
 /// The catchable types of a [`ThrowInfoAbs`], the most derived first.
 #[repr(C)]
 pub(crate) struct CatchableTypeArrayAbs {
     pub count: usize,
     /// The first `count` are used.
-    pub types: [*const CatchableTypeAbs; 4],
+    pub types: [*const CatchableTypeAbs; ABS_TYPES],
 }
 
 /// [`CatchableType`] with addresses in place of RVAs.
@@ -242,7 +245,7 @@ const _: () = {
     assert!(size_of::<TryBlockMapEntry3>() == 20);
     assert!(size_of::<HandlerType3>() == 20);
     assert!(size_of::<ThrowInfoAbs>() == 32);
-    assert!(size_of::<CatchableTypeArrayAbs>() == 40);
+    assert!(size_of::<CatchableTypeArrayAbs>() == 72);
     assert!(size_of::<CatchableTypeAbs>() == 40);
     assert!(offset_of!(CatchableTypeAbs, copy_function) == 32);
 };
@@ -857,7 +860,7 @@ impl Thrown {
             let Some(array) = (unsafe { info.catchable_types.as_ref() }) else {
                 return Vec::new();
             };
-            return array.types[..array.count.min(4)]
+            return array.types[..array.count.min(ABS_TYPES)]
                 .iter()
                 .map(|&ct| {
                     // SAFETY: as above.
@@ -1290,7 +1293,7 @@ pub unsafe extern "win64" fn _CxxThrowException(object: *mut c_void, throw_info:
 ///
 /// # Safety
 /// As [`_CxxThrowException`]; `ctx` is the shim's captured context.
-unsafe extern "sysv64" fn cxx_throw(
+pub(crate) unsafe extern "sysv64" fn cxx_throw(
     object: *mut c_void,
     throw_info: *const c_void,
     ctx: *mut Context,
@@ -2413,7 +2416,16 @@ mod tests {
         let base = abs_catchable(&EXCEPTION_TD);
         let types = CatchableTypeArrayAbs {
             count: 2,
-            types: [&derived, &base, ptr::null(), ptr::null()],
+            types: [
+                &derived,
+                &base,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            ],
         };
         let info = ThrowInfoAbs {
             attributes: TI_VICTORY_ABSOLUTE,
