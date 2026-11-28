@@ -217,6 +217,24 @@ thread_local! {
     static FLS_VALUES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The processor this thread is taken to run on: its ideal processor when
+/// its affinity mask allows it, else the lowest processor of the mask. The
+/// host does not say which core runs us, and a title that pins its workers
+/// (`SetThreadAffinityMask`, `SetThreadIdealProcessor`) and then asks
+/// (`GetCurrentProcessorNumber`) expects the core it chose.
+pub(crate) fn current_processor() -> u32 {
+    let thread = current();
+    let affinity = thread.affinity.load(Ordering::Relaxed);
+    let ideal = thread.ideal.load(Ordering::Relaxed);
+    if ideal < usize::BITS && affinity & (1usize << ideal) != 0 {
+        ideal
+    } else if affinity != 0 {
+        affinity.trailing_zeros()
+    } else {
+        0
+    }
+}
+
 /// This thread's object, made now if it was not created by `CreateThread`
 /// (the main thread): registered under `Host::thread_id()`, `running` true,
 /// suspend 0.
@@ -1610,5 +1628,22 @@ mod tests {
     #[test]
     fn every_export_is_listed() {
         assert_eq!(exports().len(), 40);
+    }
+
+    /// The processor a thread is told it runs on follows its affinity mask
+    /// and ideal processor.
+    #[test]
+    fn the_current_processor_follows_affinity_and_ideal() {
+        let me = GetCurrentThread();
+        let before = SetThreadAffinityMask(me, 0b1100);
+        assert_ne!(before, 0);
+        assert_eq!(current_processor(), 2);
+        SetThreadIdealProcessor(me, 3);
+        assert_eq!(current_processor(), 3);
+        // An ideal outside the mask does not count.
+        SetThreadIdealProcessor(me, 7);
+        assert_eq!(current_processor(), 2);
+        SetThreadAffinityMask(me, before);
+        SetThreadIdealProcessor(me, 0);
     }
 }

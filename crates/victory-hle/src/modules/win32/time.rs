@@ -501,9 +501,10 @@ pub extern "win64" fn GetActiveProcessorGroupCount() -> u16 {
     1
 }
 
-/// Always processor 0: the host does not say which one runs us.
+/// The processor the thread's affinity and ideal processor name
+/// (`threads::current_processor`): the host does not say which one runs us.
 pub extern "win64" fn GetCurrentProcessorNumber() -> DWORD {
-    0
+    super::threads::current_processor()
 }
 
 /// A processor's group and number in it.
@@ -515,11 +516,16 @@ pub struct PROCESSOR_NUMBER {
     pub reserved: u8,
 }
 
-/// Group 0, processor 0 (see [`GetCurrentProcessorNumber`]).
+/// Group 0 and the processor of [`GetCurrentProcessorNumber`].
 pub extern "win64" fn GetCurrentProcessorNumberEx(out: *mut PROCESSOR_NUMBER) {
     if !out.is_null() {
+        let number = PROCESSOR_NUMBER {
+            group: 0,
+            number: super::threads::current_processor().min(255) as u8,
+            reserved: 0,
+        };
         // SAFETY: the title's out parameter, checked non-null.
-        unsafe { out.write_unaligned(PROCESSOR_NUMBER::default()) };
+        unsafe { out.write_unaligned(number) };
     }
 }
 

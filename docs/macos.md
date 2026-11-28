@@ -302,7 +302,7 @@ the milestone that replaces it.
 - `victory-hle/src/modules/win32`, `time`: `GetLocalTime` is UTC and
   `GetTimeZoneInformation` reports no zone (bias 0), so
   `FileTimeToLocalFileTime` and `LocalFileTimeToFileTime` copy;
-  `GetSystemTimes` is all zeros; `GetCurrentProcessorNumber` is always 0; processors are capped
+  `GetSystemTimes` is all zeros; `GetCurrentProcessorNumber` is the thread's ideal processor within its affinity mask, else the mask's lowest (the host does not say which core runs us); processors are capped
   at 64 (one group); `GetLogicalProcessorInformationEx` describes no caches
   or groups; Windows is reported as 10, build 19044, the computer as
   `VICTORY`, the directories as `C:\Windows`. On macOS the available
