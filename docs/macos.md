@@ -162,7 +162,14 @@ the milestone that replaces it.
   match takes it; so does the mapping fail for a store of `rsp` (`mov gs:[d], rsp`, which inside the thunk would
   store the thunk's own rsp; MSVC does not emit it). A thread's TLS blocks
   for an image mapped after the thread attached appear when it attaches
-  again. M2a/M2b.
+  again. The executable's static TLS has index 0 whenever it is mapped and
+  DLLs get indices from 1 (`teb::register_tls`): MSVC links an
+  executable's thread-local accesses with the constant 0 in place of
+  `_tls_index`, as Windows sets the executable's TLS up before any DLL's;
+  the title's executable, mapped after its DLLs, read and wrote a DLL's
+  block through slot 0 (the second run on a Mac: a bad pointer on the main
+  thread and the allocator's assertions on the workers) until 2026-11-28.
+  M2a/M2b.
 - `victory-loader`, `faults`: a fault in title code that is not a Zen 2
   instruction to emulate is handed to `seh` on the thread's own stack; a
   thread with no room left there (a stack overflow) gets the old crash

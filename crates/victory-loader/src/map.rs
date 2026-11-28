@@ -465,7 +465,14 @@ impl MappedImage {
             // SAFETY: `len` bytes of our image, checked by `at`.
             unsafe { std::slice::from_raw_parts(self.at(start, len)?, len) }
         };
-        let index = crate::teb::register_tls(init, zero_fill).ok_or(MapError::TlsImages)?;
+        let error = |error| match error {
+            crate::teb::TlsError::TooMany => MapError::TlsImages,
+            crate::teb::TlsError::ExecutableIndexTaken => MapError::Malformed(
+                "a second executable with static TLS: index 0 is the first's".to_owned(),
+            ),
+        };
+        let executable = !self.info.is_dll();
+        let index = crate::teb::register_tls(init, zero_fill, executable).map_err(error)?;
         let index_at = self.at(offset(index_va, "index")?, 4)?.cast::<u32>();
         // SAFETY: four bytes of our writable image, checked above.
         unsafe { index_at.write_unaligned(index) };

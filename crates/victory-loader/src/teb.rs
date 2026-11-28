@@ -103,24 +103,52 @@ struct TlsImage {
 static TLS_REGISTRY: Mutex<Vec<Option<TlsImage>>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Registers an image's static TLS and returns its index; `None` when
-/// [`TLS_IMAGES`] images have one already.
-pub(crate) fn register_tls(init: &[u8], zero_fill: usize) -> Option<u32> {
+/// Why an image's static TLS could not be registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TlsError {
+    /// [`TLS_IMAGES`] images have an index already.
+    TooMany,
+    /// An executable holds index 0 already.
+    ExecutableIndexTaken,
+}
+
+/// Registers an image's static TLS and returns its index. An executable
+/// gets index 0, as on Windows, where the executable's TLS is set up before
+/// any DLL's: MSVC links an executable's thread-local accesses with the
+/// constant 0 in place of `_tls_index` (`mov rcx, gs:[0x58]; mov rcx, [rcx]`),
+/// so a title's executable mapped after its DLLs read a DLL's block until
+/// 2026-11-28. A DLL gets an index from 1.
+pub(crate) fn register_tls(
+    init: &[u8],
+    zero_fill: usize,
+    executable: bool,
+) -> Result<u32, TlsError> {
     let mut images = lock(&TLS_REGISTRY);
-    let index = match images.iter().position(Option::is_none) {
-        Some(free) => free,
-        None if images.len() < TLS_IMAGES => {
-            images.push(None);
-            images.len() - 1
+    if images.is_empty() {
+        // Index 0 is the executable's, whenever it comes.
+        images.push(None);
+    }
+    let index = if executable {
+        if images[0].is_some() {
+            return Err(TlsError::ExecutableIndexTaken);
         }
-        None => return None,
+        0
+    } else {
+        match images.iter().skip(1).position(Option::is_none) {
+            Some(free) => free + 1,
+            None if images.len() < TLS_IMAGES => {
+                images.push(None);
+                images.len() - 1
+            }
+            None => return Err(TlsError::TooMany),
+        }
     };
     images[index] = Some(TlsImage {
         generation: GENERATION.fetch_add(1, Relaxed),
         init: init.into(),
         zero_fill,
     });
-    Some(index as u32)
+    Ok(index as u32)
 }
 
 /// Frees an index of [`register_tls`]: the image is unmapped.
@@ -538,11 +566,12 @@ mod tests {
 
     #[test]
     fn tls_indices_are_handed_out_and_taken_back() {
-        let a = register_tls(&[1, 2, 3], 5).unwrap();
-        let b = register_tls(&[], 0).unwrap();
+        let a = register_tls(&[1, 2, 3], 5, false).unwrap();
+        let b = register_tls(&[], 0, false).unwrap();
         assert_ne!(a, b);
+        assert!(a != 0 && b != 0, "index 0 is the executable's");
         unregister_tls(a);
-        let c = register_tls(&[9], 0).unwrap();
+        let c = register_tls(&[9], 0, false).unwrap();
         // A freed index is used again: by this registration, or by another
         // test's that ran between the two calls (the registry is shared).
         let a_taken = lock(&TLS_REGISTRY)
@@ -553,9 +582,31 @@ mod tests {
         unregister_tls(c);
     }
 
+    /// MSVC's executables read their thread-locals through slot 0 of the
+    /// TLS array without reading `_tls_index`: the executable gets index 0
+    /// whenever it is mapped, and one at a time.
+    #[test]
+    fn the_executable_gets_tls_index_zero() {
+        let dll = register_tls(&[1], 0, false).unwrap();
+        assert_ne!(dll, 0);
+        let exe = register_tls(&[2, 2], 8, true).unwrap();
+        assert_eq!(exe, 0);
+        assert_eq!(
+            register_tls(&[3], 0, true),
+            Err(TlsError::ExecutableIndexTaken)
+        );
+        let later = register_tls(&[4], 0, false).unwrap();
+        assert_ne!(later, 0);
+        unregister_tls(exe);
+        assert_eq!(register_tls(&[5], 0, true), Ok(0));
+        unregister_tls(0);
+        unregister_tls(dll);
+        unregister_tls(later);
+    }
+
     #[test]
     fn an_attached_thread_has_a_teb_with_its_own_facts() {
-        let index = register_tls(&[7, 0, 0, 0], 4).unwrap();
+        let index = register_tls(&[7, 0, 0, 0], 4, false).unwrap();
         let teb = attach_current_thread();
         assert_eq!(current_teb(), Some(teb));
         assert_eq!(
