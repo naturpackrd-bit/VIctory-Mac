@@ -45,6 +45,8 @@ pub mod window;
 #[cfg(not(windows))]
 pub mod winrt;
 pub mod xasync;
+#[cfg(not(windows))]
+pub mod xaudio2;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -100,6 +102,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(bcrypt::module());
     #[cfg(not(windows))]
     all.push(com::module());
+    #[cfg(not(windows))]
+    all.push(xaudio2::module());
     #[cfg(not(windows))]
     all.push(wer::module());
     #[cfg(not(windows))]
