@@ -242,8 +242,9 @@ the milestone that replaces it.
   `PAGE_EXECUTE_READWRITE` (the loader keeps no record of its sections').
   M2b/M2c.
 - `victory-hle/src/modules/win32`, `time`: `GetLocalTime` is UTC and
-  `GetTimeZoneInformation` reports no zone (bias 0); `GetSystemTimes` is
-  all zeros; `GetCurrentProcessorNumber` is always 0; processors are capped
+  `GetTimeZoneInformation` reports no zone (bias 0), so
+  `FileTimeToLocalFileTime` and `LocalFileTimeToFileTime` copy;
+  `GetSystemTimes` is all zeros; `GetCurrentProcessorNumber` is always 0; processors are capped
   at 64 (one group); `GetLogicalProcessorInformationEx` describes no caches
   or groups; Windows is reported as 10, build 19044, the computer as
   `VICTORY`, the directories as `C:\Windows`. On macOS the available
@@ -307,7 +308,8 @@ the milestone that replaces it.
   ignores the frame, so `__finally` blocks between are not run;
   `_seh_filter_exe` runs no `signal` handler and `abort` runs no `SIGABRT`
   handler; `_beginthread` returns a handle already closed (as Windows), so
-  it cannot be waited on; local time is UTC (no time zone); the Bessel
+  it cannot be waited on; local time is UTC (no time zone: `_ftime64` gives
+  `timezone` and `dstflag` 0); the Bessel
   functions return NaN with `EDOM`; `_expand` always fails; `system` runs
   nothing; `rand_s` is not cryptographic; `getenv`'s pointer is inside the
   environment's array, valid until the next `_putenv` (as on Windows);
@@ -385,8 +387,8 @@ the milestone that replaces it.
   table holds the common errors only (others `ERROR_MR_MID_NOT_FOUND`) and
   modules have no message tables; floating-point inserts are copied as
   text; the time zone is UTC (`TzSpecificLocalTimeToSystemTime` applies the
-  bias it is given); `GetNumaAvailableMemoryNodeEx` reports physical
-  memory. M2b/M2c.
+  bias it is given); the user's region is `US` (`GetUserDefaultGeoName`);
+  `GetNumaAvailableMemoryNodeEx` reports physical memory. M2b/M2c.
 - `victory-hle/src/modules/window.rs`: no host window and no input
   (`GetKeyState`, `GetAsyncKeyState`, `MapVirtualKey`, `ToUnicode`,
   `GetRawInputData` give nothing, `TranslateMessage` translates nothing,
@@ -447,7 +449,9 @@ the milestone that replaces it.
   the initial commit unless `STACK_SIZE_PARAM_IS_A_RESERVATION` says
   otherwise, and the reservation is the executable's or the commit rounded
   up to 1 MiB; the commit itself is not tracked (the whole stack is host
-  memory). M2c.
+  memory). `GetProcessId` knows this process only (by its pseudo-handle);
+  `SetProcessPriorityBoost` succeeds and is stored nowhere (the host
+  decides boosts). M2c.
 - `victory-hle/src/modules/xasync.rs` (the GDK's task queues and async
   blocks, every host): the thread-pool, serialised, delayed-callback and
   pending-work threads of ours attach a TEB before running title callbacks
@@ -476,16 +480,25 @@ the milestone that replaces it.
 - `victory-hle/src/modules/media.rs` off Windows: no Media Foundation, so
   `MFCreateSourceResolver` reports an unsupported scheme and opening a
   source fails as it does on a host without it; paths on our drives are not
-  translated (M3 decides video playback). M3.
+  translated (M3 decides video playback). `MFStartup`, `MFShutdown` and
+  `MFGetSystemTime` are ours; attribute stores and media types
+  (`MFCreateAttributes`, `MFCreateMediaType`) are real stores of the seven
+  value types, with `Compare`, `CopyAllItems`, `LockStore` and
+  `IsEqual`, but `GetRepresentation` is `E_NOTIMPL`; `mfreadwrite.dll`'s
+  `MFCreateSourceReaderFromMediaSource` is refused with
+  `MF_E_UNSUPPORTED_SERVICE` (no media pipeline: the title's videos are
+  Bink). M3.
 - `victory-hle/src/modules/net.rs` off Windows: every call that passes the
   module's checks and would reach the host's Winsock or WinHTTP fails
-  instead, with `WSASYSNOTREADY` as the last error and the result type's
-  failure value (`SOCKET_ERROR`, `INVALID_SOCKET`, a null handle), said
-  once per call: the title is offline, as a console without a network. The
-  Winsock and WinHTTP functions the module does not override (`WSAStartup`,
-  `WSAGetLastError`, `socket`, ...) are the host's on Windows and nobody's
-  off it, so they get the runner's policy stubs until the census of your
-  dump names the set to serve. M3.
+  instead, with the result type's failure value (`SOCKET_ERROR`,
+  `INVALID_SOCKET`, a null handle), said once per call: the title is
+  offline, as a console without a network. Winsock, by name and by
+  ordinal, is all offline: `WSAStartup` (2.2), `WSAGetLastError`, the byte
+  swaps, `inet_addr`, `gethostname` (`victory`) and `__WSAFDIsSet` are
+  real, `socket` fails with `WSAEAFNOSUPPORT`, every call on a socket with
+  `WSAENOTSOCK`, anything else with `WSASYSNOTREADY`. WinHTTP parses URLs
+  (`WinHttpCrackUrl`) and fails every request: no session handle exists, so
+  every call on a handle fails with `ERROR_INVALID_HANDLE`. M3.
 - `victory-hle/src/modules/xsystem.rs` off Windows: a registry key that is
   not ours is `FILE_NOT_FOUND` to open or query and `INVALID_HANDLE` to
   close (there is no host registry). M2c.

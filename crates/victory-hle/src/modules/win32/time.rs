@@ -313,6 +313,28 @@ pub extern "win64" fn SystemTimeToFileTime(st: *const SYSTEMTIME, out: *mut FILE
     TRUE
 }
 
+/// The zone is UTC ([`GetTimeZoneInformation`]): local file times are UTC
+/// file times, so both conversions copy.
+fn copy_file_time(ft: *const FILETIME, out: *mut FILETIME) -> BOOL {
+    if ft.is_null() || out.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // SAFETY: the title's file times, checked non-null.
+    unsafe { out.write_unaligned(ft.read_unaligned()) };
+    TRUE
+}
+
+/// A UTC file time in the local zone: the same (see [`copy_file_time`]).
+pub extern "win64" fn FileTimeToLocalFileTime(ft: *const FILETIME, out: *mut FILETIME) -> BOOL {
+    copy_file_time(ft, out)
+}
+
+/// A local file time in UTC: the same (see [`copy_file_time`]).
+pub extern "win64" fn LocalFileTimeToFileTime(ft: *const FILETIME, out: *mut FILETIME) -> BOOL {
+    copy_file_time(ft, out)
+}
+
 /// A time zone: its offset from UTC and when daylight time starts and ends.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -877,6 +899,8 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(GetLocalTime),
         hle_export!(FileTimeToSystemTime),
         hle_export!(SystemTimeToFileTime),
+        hle_export!(FileTimeToLocalFileTime),
+        hle_export!(LocalFileTimeToFileTime),
         hle_export!(GetTimeZoneInformation),
         hle_export!(GetSystemTimes),
         hle_export!(GetSystemInfo),
@@ -981,6 +1005,20 @@ mod tests {
         let mut now = SYSTEMTIME::default();
         GetSystemTime(&mut now);
         assert!(now.year >= 2024, "{now:?}");
+    }
+
+    #[test]
+    fn local_file_times_are_utc() {
+        let ft = FILETIME::new(0x01DA_0000_1234_5678);
+        let mut out = FILETIME::default();
+        assert_eq!(FileTimeToLocalFileTime(&ft, &mut out), TRUE);
+        assert_eq!(out, ft);
+        let mut back = FILETIME::default();
+        assert_eq!(LocalFileTimeToFileTime(&out, &mut back), TRUE);
+        assert_eq!(back, ft);
+        victory_loader::teb::attach_current_thread();
+        assert_eq!(FileTimeToLocalFileTime(&ft, std::ptr::null_mut()), FALSE);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
     }
 
     #[test]

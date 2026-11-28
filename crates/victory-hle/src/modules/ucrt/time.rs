@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use super::runtime::{EINVAL, EPERM, ERANGE, set_errno};
+use super::runtime::{_invalid_parameter_noinfo, EINVAL, EPERM, ERANGE, set_errno};
 use crate::{HleExport, hle_export};
 
 /// The CRT's `struct tm`.
@@ -819,6 +819,17 @@ pub extern "win64" fn _ftime64_s(out: *mut Timeb) -> i32 {
     0
 }
 
+/// [`_ftime64_s`] without a result; null is an invalid parameter (`EINVAL`),
+/// as the CRT's validation reports it.
+pub extern "win64" fn _ftime64(out: *mut Timeb) {
+    if out.is_null() {
+        set_errno(EINVAL);
+        _invalid_parameter_noinfo();
+        return;
+    }
+    _ftime64_s(out);
+}
+
 /// See [`_ftime64_s`].
 pub extern "win64" fn _ftime32_s(out: *mut Timeb32) -> i32 {
     if out.is_null() {
@@ -898,6 +909,7 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(__tzname),
         hle_export!(__dstbias),
         hle_export!(_ftime64_s),
+        hle_export!(_ftime64),
         hle_export!(_ftime32_s),
         hle_export!(_getsystime),
         hle_export!(_setsystime),
@@ -1074,7 +1086,30 @@ mod tests {
     }
 
     #[test]
+    fn ftime64_gives_now_in_utc() {
+        let mut out = Timeb {
+            time: 0,
+            millitm: 9999,
+            timezone: 5,
+            dstflag: 1,
+        };
+        let before = _time64(std::ptr::null_mut());
+        _ftime64(&mut out);
+        let after = _time64(std::ptr::null_mut());
+        assert!((before..=after).contains(&out.time));
+        assert!(out.millitm < 1000);
+        assert_eq!((out.timezone, out.dstflag), (0, 0));
+        assert_eq!(std::mem::size_of::<Timeb>(), 16);
+        extern "win64" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+        use super::super::runtime::{_set_thread_local_invalid_parameter_handler, errno};
+        let _ = _set_thread_local_invalid_parameter_handler(Some(ignore));
+        _ftime64(std::ptr::null_mut());
+        assert_eq!(errno(), EINVAL);
+        let _ = _set_thread_local_invalid_parameter_handler(None);
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 44);
+        assert_eq!(exports().len(), 45);
     }
 }

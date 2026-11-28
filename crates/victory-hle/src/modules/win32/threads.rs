@@ -658,6 +658,22 @@ pub extern "win64" fn SetThreadPriorityBoost(handle: HANDLE, _disable: BOOL) -> 
     BOOL::from(thread_or_error(handle).is_some())
 }
 
+/// The id of the process a handle names: only this one, by its
+/// pseudo-handle (`GetCurrentProcess()`, which `DuplicateHandle` gives back
+/// for itself); anything else is `ERROR_INVALID_HANDLE`.
+pub extern "win64" fn GetProcessId(process: HANDLE) -> DWORD {
+    if process as usize == INVALID_HANDLE_VALUE {
+        return handles::GetCurrentProcessId();
+    }
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+}
+
+/// Accepted and stored nowhere: the host decides boosts, as for threads.
+pub extern "win64" fn SetProcessPriorityBoost(_process: HANDLE, _disable: BOOL) -> BOOL {
+    1
+}
+
 /// Boosts are never disabled: writes 0.
 pub extern "win64" fn GetThreadPriorityBoost(handle: HANDLE, out: *mut BOOL) -> BOOL {
     if thread_or_error(handle).is_none() {
@@ -1164,6 +1180,8 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(GetThreadPriority),
         hle_export!(SetThreadPriorityBoost),
         hle_export!(GetThreadPriorityBoost),
+        hle_export!(GetProcessId),
+        hle_export!(SetProcessPriorityBoost),
         hle_export!(SetThreadAffinityMask),
         hle_export!(SetThreadIdealProcessor),
         hle_export!(SetThreadIdealProcessorEx),
@@ -1518,7 +1536,26 @@ mod tests {
     }
 
     #[test]
+    fn the_process_handle_names_this_process() {
+        attach_current_thread();
+        let id = handles::GetCurrentProcessId();
+        assert_eq!(GetProcessId(GetCurrentProcess()), id);
+        let process = GetCurrentProcess();
+        let mut duplicate: HANDLE = std::ptr::null_mut();
+        assert_eq!(
+            DuplicateHandle(process, process, process, &mut duplicate, 0, 0, 0),
+            1
+        );
+        assert_eq!(GetProcessId(duplicate), id);
+        SetLastError(0);
+        assert_eq!(GetProcessId(GetCurrentThread()), 0);
+        assert_eq!(GetLastError(), ERROR_INVALID_HANDLE);
+        assert_eq!(GetProcessId(std::ptr::null_mut()), 0);
+        assert_eq!(SetProcessPriorityBoost(process, 1), 1);
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 37);
+        assert_eq!(exports().len(), 39);
     }
 }

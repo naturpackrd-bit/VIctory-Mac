@@ -440,6 +440,12 @@ pub extern "win64" fn GetSystemDefaultLocaleName(out: *mut u16, cch: i32) -> i32
     locale_name(out, cch)
 }
 
+/// The user's region, the locale's: `US` (its ISO 3166 name) and its NUL,
+/// 3 units; 3 when `cch` is 0.
+pub extern "win64" fn GetUserDefaultGeoName(out: *mut u16, cch: i32) -> i32 {
+    put(&wide_z("US"), out, cch)
+}
+
 /// English (United States).
 pub extern "win64" fn GetUserDefaultLCID() -> u32 {
     LCID_EN_US
@@ -2324,6 +2330,7 @@ pub(crate) fn exports() -> Vec<HleExport> {
         hle_export!(IsDBCSLeadByteEx),
         hle_export!(GetUserDefaultLocaleName),
         hle_export!(GetSystemDefaultLocaleName),
+        hle_export!(GetUserDefaultGeoName),
         hle_export!(GetUserDefaultLCID),
         hle_export!(GetSystemDefaultLCID),
         hle_export!(GetUserDefaultLangID),
@@ -3038,7 +3045,18 @@ mod tests {
     }
 
     #[test]
+    fn the_region_is_us() {
+        attach();
+        assert_eq!(GetUserDefaultGeoName(std::ptr::null_mut(), 0), 3);
+        let mut name = [9u16; 4];
+        assert_eq!(GetUserDefaultGeoName(name.as_mut_ptr(), 4), 3);
+        assert_eq!(&name[..3], &w("US")[..]);
+        assert_eq!(GetUserDefaultGeoName(name.as_mut_ptr(), 2), 0);
+        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+    }
+
+    #[test]
     fn every_export_is_listed() {
-        assert_eq!(exports().len(), 74);
+        assert_eq!(exports().len(), 75);
     }
 }
