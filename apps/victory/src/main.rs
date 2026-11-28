@@ -61,6 +61,19 @@ enum Command {
         /// List every missing `dll!function`, most used first.
         #[arg(long)]
         missing: bool,
+        /// Only this executable's dependency chain: it and the DLLs of the
+        /// paths `run` would map for it (it may be anywhere).
+        #[arg(long, value_name = "EXE")]
+        from: Option<PathBuf>,
+        /// DLLs our runtime serves to take from the folder all the same
+        /// (`msvcp140.dll,concrt140.dll`), as `run --prefer` does.
+        #[arg(long, value_name = "DLL", value_delimiter = ',')]
+        prefer: Vec<String>,
+        /// With `--from`: serve Microsoft's C++ runtime DLLs (msvcp140.dll
+        /// and its satellites) from VIctory even when the folder ships
+        /// them; without it they are preferred, as `run` does.
+        #[arg(long)]
+        own_runtime: bool,
     },
     /// List the `dll!export` pairs an import library describes.
     LibExports {
@@ -162,6 +175,19 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// DLLs our runtime serves to map from the title's folder all the
+        /// same, binding their importers to them first (a package that
+        /// ships Microsoft's C++ runtime: `msvcp140.dll,concrt140.dll`).
+        #[cfg(not(windows))]
+        #[arg(long, value_name = "DLL", value_delimiter = ',')]
+        prefer: Vec<String>,
+        /// Serve Microsoft's C++ runtime DLLs (msvcp140.dll and its
+        /// satellites) from VIctory even when the folder ships them;
+        /// without it those in the folder are mapped from it, as if named
+        /// in `--prefer`.
+        #[cfg(not(windows))]
+        #[arg(long)]
+        own_runtime: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -209,7 +235,10 @@ fn main() -> Result<()> {
             paths,
             strict,
             missing,
-        } => census::run(paths, strict, missing),
+            from,
+            prefer,
+            own_runtime,
+        } => census::run(paths, strict, missing, from, &prefer, own_runtime),
         #[cfg(not(target_arch = "x86_64"))]
         Command::Census { .. } => runtime_only(),
         Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
@@ -259,9 +288,24 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            #[cfg(not(windows))]
+            prefer,
+            #[cfg(not(windows))]
+            own_runtime,
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            #[cfg(not(windows))]
+            return run::run(
+                &exe,
+                unimplemented,
+                strict,
+                execute,
+                console,
+                &prefer,
+                own_runtime,
+            );
+            #[cfg(windows)]
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(not(target_arch = "x86_64"))]

@@ -106,7 +106,28 @@ the milestone that replaces it.
   `(title dll)` (the DLL lacks the name, or the import is by ordinal) or
   `(dll absent)` in `--missing` (grouped by DLL); an import both could serve
   counts as `hle`, as `run` binds it; and the census fails when an image
-  could not be read, naming it. M2c.
+  could not be read, naming it. `census --from <exe>` tallies only the
+  executable's dependency chain: it and the DLLs of the paths `run` would
+  map for it (static imports, followed recursively; a DLL nothing in the
+  chain imports, or one our runtime serves, is left out), listed under
+  `chain of <exe>: N images` in the order `run` maps them (each DLL after
+  the DLLs it imports, the executable last) with their importers.
+  `--prefer <dll>[,<dll>...]` (`run` and `census`) names DLLs our runtime
+  serves that are mapped from the folder all the same, their importers
+  bound to their exports first (they replace ours), then to our runtime
+  (what they lack), then to the other title DLLs; the census counts such an
+  import as `title`. A preferred DLL the folder lacks is a warning and ours
+  serves it. Decided 2026-11-28 (option 2): a package that ships
+  Microsoft's C++ runtime, `msvcp140.dll` and its satellites
+  (`msvcp140_1`, `_2`, `_atomic_wait`, `_codecvt_ids`), has those present
+  beside the executable preferred by default (`title::MICROSOFT_RUNTIME`;
+  `run` prints them on its `preferred` line), Microsoft's code being what
+  our `msvcp.rs`/`msvcp_io.rs` imitate; `--own-runtime` (`run`, and
+  `census --from`) serves them from VIctory instead, which is how the
+  fallback classes are exercised. `concrt140.dll`, `vccorlib140.dll` and
+  `vcomp140.dll` need no preferring: nothing of ours serves them, so they
+  are title DLLs already. `vcruntime140.dll` and `vcruntime140_1.dll` are
+  refused in `--prefer`: their exception handlers must be ours. M2c.
 - `victory-loader`, `map` (our own loader): an import nobody resolves gets,
   by `UnimplementedPolicy`, a refusal of the mapping (`Refuse`), a stub that
   traps (`Trap`) or one that logs its first call and returns 0 (`Zero`);

@@ -81,7 +81,7 @@ pub fn run(
     } else {
         HostPolicy::default()
     });
-    let wanted = |dll: &str| title_dll(&resolver.host, dll);
+    let wanted = |dll: &str| title_dll(&resolver.host, dll, &[]);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
@@ -429,7 +429,8 @@ impl LateDlls {
             }
             let new = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
-                let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
+                let wanted =
+                    |dll: &str| title_dll(&self.host, dll, &[]) && image_named(dll).is_none();
                 let new = victory_loader::load_title_dll(
                     file,
                     &self.title_dir,
@@ -629,7 +630,10 @@ mod cpu_check_tests {
 /// Off Windows (docs/macos.md, M2b) the title is mapped by our own loader
 /// (`victory_loader::map`): its DLLs, dependencies first, then the
 /// executable, each bound against our runtime and the DLLs before it, and
-/// started on a thread of its own with the stack it asks for.
+/// started on a thread of its own with the stack it asks for. The DLLs of
+/// `prefer`, and (unless `own_runtime`) Microsoft's C++ runtime DLLs beside
+/// the executable, are mapped from the folder too, though our runtime
+/// serves them, and bound to before our runtime.
 #[cfg(not(windows))]
 pub fn run(
     exe: &Path,
@@ -637,10 +641,20 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Console,
+    prefer: &[String],
+    own_runtime: bool,
 ) -> Result<()> {
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::stubs::UnimplementedPolicy;
 
+    let title_dir = exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut preferred = crate::title::preferred(prefer)?;
+    if !own_runtime {
+        preferred = crate::title::with_microsoft_runtime(preferred, title_dir);
+    }
     // The title's addresses below 4 GiB are kept for it first, while as
     // little as can be of ours is mapped (a tools build of a test binary may
     // have none free).
@@ -675,11 +689,21 @@ pub fn run(
     } else {
         HostPolicy::default()
     });
-    let wanted = |dll: &str| title_dll(&hle.host, dll);
-    let title_dir = exe
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let wanted = |dll: &str| title_dll(&hle.host, dll, &preferred);
+    if !preferred.is_empty() {
+        println!(
+            "preferred      {} (mapped from the folder before VIctory's; --own-runtime for ours)",
+            preferred.join(", ")
+        );
+    }
+    for dll in &preferred {
+        if find_file(title_dir, dll).is_none() {
+            println!(
+                "warning        {dll} (--prefer) is not in {}: VIctory serves it",
+                title_dir.display()
+            );
+        }
+    }
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -715,6 +739,7 @@ pub fn run(
                 title_dir,
                 &hle,
                 &wanted,
+                &preferred,
                 policy,
                 &mut dlls,
                 &mut visiting,
@@ -723,7 +748,9 @@ pub fn run(
     }
     let imported: Vec<&str> = info.imports.iter().map(|m| m.dll.as_str()).collect();
     let mapped: Vec<&str> = dlls.iter().map(|(name, _)| name.as_str()).collect();
-    let absent = absent_title_dlls(&imported, &mapped, &wanted);
+    // A preferred DLL the folder lacks is ours, as without `--prefer`.
+    let own = |dll: &str| title_dll(&hle.host, dll, &[]);
+    let absent = absent_title_dlls(&imported, &mapped, &own);
     if !absent.is_empty() {
         let message = format!(
             "{} not in {}, and neither the host nor VIctory provides {}: the package is \
@@ -745,7 +772,7 @@ pub fn run(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let resolver = TitleResolver::new(&hle, &dlls);
+    let resolver = TitleResolver::new(&hle, &dlls, &preferred);
     // SAFETY: our own allocation from `Host::allocate`, which nothing uses.
     let image =
         unsafe { MappedImage::map_with_reserved(&bytes, &exe_name, &resolver, policy, reserved) }
@@ -783,8 +810,17 @@ pub fn run(
     victory_hle::runtime::set_export_lookup(lookup);
     let late_dir = title_dir.to_owned();
     let late_hle = HleResolver::new(hle.host.clone());
+    let late_preferred = preferred.clone();
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
-        late_load(file, &LOADER_LOCK, &late_dir, &late_hle, policy).map_err(|e| format!("{e:#}"))
+        late_load(
+            file,
+            &LOADER_LOCK,
+            &late_dir,
+            &late_hle,
+            &late_preferred,
+            policy,
+        )
+        .map_err(|e| format!("{e:#}"))
     }));
 
     if !execute {
@@ -970,13 +1006,16 @@ fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// imports (`wanted`), each bound against our runtime and the DLLs in
 /// `mapped`, to which it is added under its file's own spelling. Nothing
 /// is done for one mapped already, one being mapped (a cycle), or one the
-/// folder lacks (the caller reports those).
+/// folder lacks (the caller reports those). The DLLs of `preferred` bind
+/// before our runtime (`TitleResolver`).
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn map_dll(
     name: &str,
     title_dir: &Path,
     hle: &victory_hle::HleResolver,
     wanted: &dyn Fn(&str) -> bool,
+    preferred: &[String],
     policy: victory_loader::stubs::UnimplementedPolicy,
     mapped: &mut Vec<(String, &'static MappedImage)>,
     visiting: &mut Vec<String>,
@@ -1015,6 +1054,7 @@ fn map_dll(
                 title_dir,
                 hle,
                 wanted,
+                preferred,
                 policy,
                 mapped,
                 visiting,
@@ -1022,7 +1062,7 @@ fn map_dll(
         }
     }
     let image = {
-        let resolver = TitleResolver::new(hle, mapped);
+        let resolver = TitleResolver::new(hle, mapped, preferred);
         let image = MappedImage::map_with(&bytes, &file_name, &resolver, policy)
             .with_context(|| format!("mapping {}", path.display()))?;
         resolver.show(&file_name);
@@ -1034,12 +1074,15 @@ fn map_dll(
     Ok(())
 }
 
-/// A title image's imports: our runtime first, then the title's DLLs mapped
-/// so far; what each import was bound to is counted for the `bound` line.
+/// A title image's imports: the preferred DLLs mapped so far (`--prefer`)
+/// first, then our runtime, then the title's other DLLs mapped so far; what
+/// each import was bound to is counted for the `bound` line.
 #[cfg(not(windows))]
 struct TitleResolver<'a> {
     hle: &'a victory_hle::HleResolver,
     dlls: &'a [(String, &'static MappedImage)],
+    /// The DLLs whose exports win over ours, lower-case.
+    preferred: &'a [String],
     hle_count: std::cell::Cell<u32>,
     title_count: std::cell::Cell<u32>,
     missing: std::cell::RefCell<Vec<String>>,
@@ -1047,10 +1090,15 @@ struct TitleResolver<'a> {
 
 #[cfg(not(windows))]
 impl<'a> TitleResolver<'a> {
-    fn new(hle: &'a victory_hle::HleResolver, dlls: &'a [(String, &'static MappedImage)]) -> Self {
+    fn new(
+        hle: &'a victory_hle::HleResolver,
+        dlls: &'a [(String, &'static MappedImage)],
+        preferred: &'a [String],
+    ) -> Self {
         TitleResolver {
             hle,
             dlls,
+            preferred,
             hle_count: Default::default(),
             title_count: Default::default(),
             missing: Default::default(),
@@ -1124,6 +1172,17 @@ impl<'a> TitleResolver<'a> {
                 name: function.to_owned(),
             },
         };
+        // A preferred DLL's own export first, as for an import.
+        let preferred = crate::title::is_preferred(self.preferred, &dll);
+        if let Some(image) = self.mapped(&dll).filter(|_| preferred)
+            && let ImportSymbol::Name { name, .. } = &symbol
+            && let Some(Export::Address(address)) = image.export_or_forward(name)
+        {
+            return Resolution::Found {
+                address,
+                provenance: Provenance::Title,
+            };
+        }
         let found = self.hle.resolve(&dll, &symbol);
         if !matches!(found, Resolution::Missing) {
             return found;
@@ -1157,9 +1216,19 @@ impl<'a> TitleResolver<'a> {
 impl victory_loader::ImportResolver for TitleResolver<'_> {
     fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
         use victory_loader::{Provenance, Resolution};
-        let resolution = match self.hle.resolve(dll, symbol) {
-            Resolution::Missing => self.title(dll, symbol),
-            found => found,
+        // A preferred DLL (mapped from the folder) replaces ours for what
+        // it exports by name; ours serves the rest.
+        let by_name = matches!(symbol, victory_pe::ImportSymbol::Name { .. });
+        let resolution = if by_name && crate::title::is_preferred(self.preferred, dll) {
+            match self.title(dll, symbol) {
+                Resolution::Missing => self.hle.resolve(dll, symbol),
+                found => found,
+            }
+        } else {
+            match self.hle.resolve(dll, symbol) {
+                Resolution::Missing => self.title(dll, symbol),
+                found => found,
+            }
         };
         let count = match resolution {
             Resolution::Found {
@@ -1188,10 +1257,11 @@ fn late_load(
     lock: &LoaderLock,
     title_dir: &Path,
     hle: &victory_hle::HleResolver,
+    preferred: &[String],
     policy: victory_loader::stubs::UnimplementedPolicy,
 ) -> Result<Option<usize>> {
     use victory_hle::runtime::set_image_path;
-    if !title_dll(&hle.host, file) {
+    if !title_dll(&hle.host, file, preferred) {
         return Ok(None);
     }
     // Waits while another thread initialises a DLL; a `DllMain` that loads
@@ -1207,12 +1277,13 @@ fn late_load(
             images.dlls.clone()
         };
         let before = dlls.len();
-        let wanted = |dll: &str| title_dll(&hle.host, dll);
+        let wanted = |dll: &str| title_dll(&hle.host, dll, preferred);
         map_dll(
             file,
             title_dir,
             hle,
             &wanted,
+            preferred,
             policy,
             &mut dlls,
             &mut Vec::new(),
@@ -1347,7 +1418,7 @@ mod forward_tests {
         let image = MappedImage::map(&bytes, "fwd.dll", &hle).expect("mapping the DLL");
         let image: &'static MappedImage = Box::leak(Box::new(image));
         let dlls = [("fwd.dll".to_owned(), image)];
-        let resolver = TitleResolver::new(&hle, &dlls);
+        let resolver = TitleResolver::new(&hle, &dlls, &[]);
         let found = |symbol: &str| match resolver.resolve("FWD.dll", &name(symbol)) {
             Resolution::Found {
                 address,
@@ -1371,5 +1442,43 @@ mod forward_tests {
             *resolver.missing.borrow(),
             ["FWD.dll!Twice", "FWD.dll!Away"]
         );
+    }
+
+    /// A preferred DLL (`--prefer`) binds before our runtime: its export
+    /// wins over ours of the same name; ours serves what it lacks, and the
+    /// other title DLLs still come after ours.
+    #[test]
+    fn a_preferred_dll_binds_before_our_runtime() {
+        let mut bytes = forwarding_dll(&[("XGameRuntimeInitialize", Ok(DIRECT))]);
+        // A base of its own: the other test's DLL stays mapped at its base.
+        bytes[0x58 + 24..0x58 + 32].copy_from_slice(&0x6A6_0000_0000u64.to_le_bytes());
+        let hle = HleResolver::new(HostPolicy::none());
+        let image = MappedImage::map(&bytes, "fwd.dll", &hle).expect("mapping the DLL");
+        let image: &'static MappedImage = Box::leak(Box::new(image));
+        let dlls = [("XGameRuntime.dll".to_owned(), image)];
+        let found = |preferred: &[String], symbol: &str| {
+            let resolver = TitleResolver::new(&hle, &dlls, preferred);
+            match resolver.resolve("xgameruntime.DLL", &name(symbol)) {
+                Resolution::Found {
+                    address,
+                    provenance,
+                } => Some((address, provenance)),
+                Resolution::Missing => None,
+            }
+        };
+        let ours = |symbol: &str| match hle.resolve("XGameRuntime.dll", &name(symbol)) {
+            Resolution::Found { address, .. } => Some((address, Provenance::Hle)),
+            Resolution::Missing => None,
+        };
+        let theirs = Some((image.base() + DIRECT as usize, Provenance::Title));
+        let initialize = "XGameRuntimeInitialize";
+        assert!(ours(initialize).is_some());
+        assert_ne!(ours(initialize), theirs);
+        assert_eq!(found(&[], initialize), ours(initialize));
+        let preferred = ["xgameruntime.dll".to_owned()];
+        assert_eq!(found(&preferred, initialize), theirs);
+        let uninitialize = "XGameRuntimeUninitialize";
+        assert!(ours(uninitialize).is_some());
+        assert_eq!(found(&preferred, uninitialize), ours(uninitialize));
     }
 }

@@ -10,7 +10,7 @@ use victory_hle::{HleResolver, HostPolicy};
 use victory_loader::Provenance;
 use victory_pe::{ImageInfo, ImportSymbol};
 
-use crate::title::title_dll;
+use crate::title::{is_preferred, title_dll};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum FunctionKey {
@@ -73,15 +73,25 @@ enum Source {
 struct TitleDlls<'a> {
     /// Whether `run` takes the DLL from the folder (`title::title_dll`).
     wanted: &'a dyn Fn(&str) -> bool,
+    /// The DLLs of `--prefer` (lower-case): bound before our runtime.
+    preferred: &'a [String],
     /// Each image's lower-case file name, and the names it exports
     /// (forwarders included).
     exports: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl TitleDlls<'_> {
-    /// Where `dll!symbol` comes from: our runtime and the host first, then
-    /// the title DLLs, as `run` binds it.
+    /// Where `dll!symbol` comes from: a preferred DLL of the folder by
+    /// name, then our runtime and the host, then the title DLLs, as `run`
+    /// binds it.
     fn source(&self, resolver: &HleResolver, dll: &str, symbol: &ImportSymbol) -> Source {
+        let exports = self.exports.get(&dll.to_ascii_lowercase());
+        if is_preferred(self.preferred, dll)
+            && let (Some(names), ImportSymbol::Name { name, .. }) = (exports, symbol)
+            && names.contains(name)
+        {
+            return Source::Title;
+        }
         match resolver.classify(dll, symbol) {
             Some(Provenance::Hle) => return Source::Hle,
             Some(Provenance::Host) => return Source::Host,
@@ -89,7 +99,7 @@ impl TitleDlls<'_> {
             None if !(self.wanted)(dll) => return Source::Missing(Mark::Nobody),
             None => {}
         }
-        match (self.exports.get(&dll.to_ascii_lowercase()), symbol) {
+        match (exports, symbol) {
             (None, _) => Source::Missing(Mark::DllAbsent),
             (Some(names), ImportSymbol::Name { name, .. }) if names.contains(name) => Source::Title,
             (Some(_), _) => Source::Missing(Mark::TitleDll),
@@ -126,60 +136,90 @@ struct DllStats {
     images: BTreeSet<PathBuf>,
 }
 
-pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> {
+pub fn run(
+    paths: Vec<PathBuf>,
+    strict: bool,
+    list_missing: bool,
+    from: Option<PathBuf>,
+    prefer: &[String],
+    own_runtime: bool,
+) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    let mut preferred = crate::title::preferred(prefer)?;
+    // As `run` does: Microsoft's runtime beside the executable is preferred.
+    if let Some(exe) = from.as_deref().filter(|_| !own_runtime) {
+        let dir = exe
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        preferred = crate::title::with_microsoft_runtime(preferred, dir);
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
         HostPolicy::default()
     });
-    let wanted = |dll: &str| title_dll(&resolver.host, dll);
+    let wanted = |dll: &str| title_dll(&resolver.host, dll, &preferred);
 
     let mut images = 0usize;
     let mut seen = BTreeSet::new();
     let mut failed = Vec::new();
     let mut dlls: BTreeMap<String, DllStats> = BTreeMap::new();
     let mut missing = MissingImports::new();
+    // With `--from`, every root's images: the chain may cross them.
+    let mut all = Vec::new();
 
     for root in &paths {
         // Every image of the root first: the title DLLs among them serve
         // the imports of the others.
-        let mut found = Vec::new();
-        for entry in walkdir::WalkDir::new(root) {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) if error.depth() == 0 => {
-                    return Err(error).context("cannot scan census input");
-                }
-                Err(error) => {
-                    failed.push(error.to_string());
-                    continue;
-                }
-            };
-            let path = entry.path();
-            if !entry.file_type().is_file() || !looks_like_pe(path) {
-                continue;
-            }
-            // Use the resolved path for deduplication and keep the original for output.
-            let identity = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if !seen.insert(identity) {
-                continue;
-            }
-            match std::fs::read(path)
-                .map_err(anyhow::Error::from)
-                .and_then(|d| ImageInfo::parse(&d).map_err(anyhow::Error::from))
-            {
-                Ok(info) => found.push((path.to_path_buf(), info)),
-                Err(e) => failed.push(format!("{}: {e}", path.display())),
-            }
+        let found = scan(root, &mut seen, &mut failed)?;
+        if from.is_some() {
+            all.extend(found);
+            continue;
         }
         let title = TitleDlls {
             wanted: &wanted,
+            preferred: &preferred,
             exports: title_exports(&found),
         };
         for (path, info) in &found {
             images += 1;
             tally_image(path, info, &resolver, &title, &mut dlls, &mut missing);
+        }
+    }
+    if let Some(exe) = &from {
+        let info = std::fs::read(exe)
+            .map_err(anyhow::Error::from)
+            .and_then(|d| ImageInfo::parse(&d).map_err(anyhow::Error::from))
+            .with_context(|| format!("reading {}", exe.display()))?;
+        let chain = dependency_chain((exe, &info), &all, &wanted);
+        println!("chain of {}: {} images", file_name(exe), chain.len());
+        for link in &chain {
+            match link.importers.as_slice() {
+                [] => println!("  {}", file_name(link.path)),
+                importers => println!(
+                    "  {}  (imported by {})",
+                    file_name(link.path),
+                    importers.join(", ")
+                ),
+            }
+        }
+        println!();
+        let title = TitleDlls {
+            wanted: &wanted,
+            preferred: &preferred,
+            exports: title_exports(&all),
+        };
+        for link in &chain {
+            images += 1;
+            tally_image(
+                link.path,
+                link.info,
+                &resolver,
+                &title,
+                &mut dlls,
+                &mut missing,
+            );
         }
     }
 
@@ -190,6 +230,12 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     println!(
         "an import both VIctory and a title DLL could serve is counted as hle, as `run` binds it"
     );
+    if !preferred.is_empty() {
+        println!(
+            "but one a preferred DLL ({}) exports is counted as title",
+            preferred.join(", ")
+        );
+    }
     println!(
         "\n{:<56} {:>6} {:>6} {:>6} {:>6} {:>8} {:>7}",
         "dll", "funcs", "hle", "host", "title", "missing", "images"
@@ -237,6 +283,129 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         );
     }
     Ok(())
+}
+
+/// The images under `root` not `seen` before, parsed; what cannot be read
+/// is added to `failed`.
+fn scan(
+    root: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    failed: &mut Vec<String>,
+) -> Result<Vec<(PathBuf, ImageInfo)>> {
+    let mut found = Vec::new();
+    for entry in walkdir::WalkDir::new(root) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.depth() == 0 => {
+                return Err(error).context("cannot scan census input");
+            }
+            Err(error) => {
+                failed.push(error.to_string());
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !entry.file_type().is_file() || !looks_like_pe(path) {
+            continue;
+        }
+        // Use the resolved path for deduplication and keep the original for output.
+        let identity = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if !seen.insert(identity) {
+            continue;
+        }
+        match std::fs::read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|d| ImageInfo::parse(&d).map_err(anyhow::Error::from))
+        {
+            Ok(info) => found.push((path.to_path_buf(), info)),
+            Err(e) => failed.push(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(found)
+}
+
+/// The file name of `path`, as the report shows it.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// One image of an executable's dependency chain.
+struct Link<'a> {
+    path: &'a Path,
+    info: &'a ImageInfo,
+    /// The file names of the images of the chain that import it, in the
+    /// chain's order (none for the executable).
+    importers: Vec<String>,
+}
+
+/// The dependency chain of the executable `exe`, in the order `run` maps
+/// it: each DLL after the DLLs it imports, in the order of the imports,
+/// and the executable last. A DLL of `found` (by file name, case ignored;
+/// the first of a name) is in it when an image in it imports it statically
+/// (`run` follows no delay imports) and `wanted` says `run` takes it from
+/// the folder. As in `run`'s `map_dll`, a cycle and an import of an
+/// executable are not followed.
+fn dependency_chain<'a>(
+    exe: (&'a Path, &'a ImageInfo),
+    found: &'a [(PathBuf, ImageInfo)],
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<Link<'a>> {
+    let mut by_name = BTreeMap::new();
+    for (path, info) in found {
+        let key = file_name(path).to_ascii_lowercase();
+        by_name.entry(key).or_insert((path.as_path(), info));
+    }
+    let mut order = Vec::new();
+    for module in &exe.1.imports {
+        visit(&module.dll, &by_name, wanted, &mut order, &mut Vec::new());
+    }
+    order.push(exe);
+    let link = |&(path, info): &(&'a Path, &'a ImageInfo)| {
+        let name = file_name(path);
+        let importers = order
+            .iter()
+            .filter(|(_, i)| i.imports.iter().any(|m| m.dll.eq_ignore_ascii_case(&name)))
+            .map(|(p, _)| file_name(p))
+            .collect();
+        Link {
+            path,
+            info,
+            importers,
+        }
+    };
+    order.iter().map(link).collect()
+}
+
+/// Adds the DLL `dll` to `order` after the DLLs it imports, as
+/// [`dependency_chain`] says.
+fn visit<'a>(
+    dll: &str,
+    by_name: &BTreeMap<String, (&'a Path, &'a ImageInfo)>,
+    wanted: &dyn Fn(&str) -> bool,
+    order: &mut Vec<(&'a Path, &'a ImageInfo)>,
+    visiting: &mut Vec<String>,
+) {
+    let key = dll.to_ascii_lowercase();
+    let mapped = |order: &[(&Path, &ImageInfo)]| {
+        order
+            .iter()
+            .any(|(path, _)| file_name(path).eq_ignore_ascii_case(&key))
+    };
+    if !wanted(dll) || key.ends_with(".exe") || visiting.contains(&key) || mapped(order) {
+        return;
+    }
+    let Some(&(path, info)) = by_name.get(&key) else {
+        return;
+    };
+    visiting.push(key);
+    for module in &info.imports {
+        visit(&module.dll, by_name, wanted, order, visiting);
+    }
+    visiting.pop();
+    order.push((path, info));
 }
 
 /// Cheap pre-filter: an `MZ` header, regardless of extension (console
@@ -311,6 +480,7 @@ mod tests {
     fn no_title_dlls() -> TitleDlls<'static> {
         TitleDlls {
             wanted: &|_| false,
+            preferred: &[],
             exports: BTreeMap::new(),
         }
     }
@@ -510,7 +680,7 @@ mod tests {
     #[test]
     fn title_dlls_of_the_folder_serve_what_they_export() {
         let resolver = HleResolver::new(HostPolicy::none());
-        let wanted = |dll: &str| title_dll(&resolver.host, dll);
+        let wanted = |dll: &str| title_dll(&resolver.host, dll, &[]);
         let exe = synthetic_image(
             vec![
                 ImportModule {
@@ -545,6 +715,7 @@ mod tests {
         ];
         let title = TitleDlls {
             wanted: &wanted,
+            preferred: &[],
             exports: title_exports(&found),
         };
         let mut dlls = BTreeMap::new();
@@ -577,5 +748,135 @@ mod tests {
                 "synthetictitle.dll!#5 (title dll)",
             ]
         );
+    }
+
+    /// A hand-made image: what it imports (`dll`, `function`) and the names
+    /// it exports.
+    fn record(imports: &[(&str, &str)], exports: &[&str]) -> ImageInfo {
+        let imports = imports
+            .iter()
+            .map(|&(dll, function)| ImportModule {
+                dll: dll.into(),
+                entries: vec![named(0, function)],
+            })
+            .collect();
+        let mut image = synthetic_image(imports, Vec::new());
+        image.exports = exports
+            .iter()
+            .map(|&name| victory_pe::ExportInfo {
+                name: Some(name.into()),
+                ordinal: 1,
+                rva: Some(0x1000),
+                forward: None,
+            })
+            .collect();
+        image
+    }
+
+    /// Each image of the chain by file name, with its importers.
+    fn names(chain: &[Link<'_>]) -> Vec<(String, Vec<String>)> {
+        chain
+            .iter()
+            .map(|link| (file_name(link.path), link.importers.clone()))
+            .collect()
+    }
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// The executable imports A and B, A imports C and `kernel32.dll` (ours),
+    /// D is imported by nobody: the chain is C, A, B, the executable, in the
+    /// order `run` maps them (dependencies first).
+    #[test]
+    fn the_chain_is_what_run_maps_dependencies_first() {
+        let resolver = HleResolver::new(HostPolicy::none());
+        let wanted = |dll: &str| title_dll(&resolver.host, dll, &[]);
+        assert!(!wanted("kernel32.dll"));
+        let exe = record(&[("A.DLL", "F"), ("b.dll", "F")], &[]);
+        let found = [
+            (PathBuf::from("game/d.dll"), record(&[], &["F"])),
+            (PathBuf::from("game/c.dll"), record(&[], &["F"])),
+            (PathBuf::from("game/b.dll"), record(&[], &["F"])),
+            (
+                PathBuf::from("game/a.dll"),
+                record(&[("c.dll", "F"), ("kernel32.dll", "GetTickCount")], &["F"]),
+            ),
+            (PathBuf::from("game/kernel32.dll"), record(&[], &["F"])),
+        ];
+        let chain = dependency_chain((Path::new("game/game.exe"), &exe), &found, &wanted);
+        assert_eq!(
+            names(&chain),
+            [
+                ("c.dll".into(), owned(&["a.dll"])),
+                ("a.dll".into(), owned(&["game.exe"])),
+                ("b.dll".into(), owned(&["game.exe"])),
+                ("game.exe".into(), owned(&[])),
+            ]
+        );
+    }
+
+    /// A DLL our runtime serves, present in the folder and preferred: in
+    /// the chain, and what it exports of its importers' names is `title`;
+    /// ours serves the rest.
+    #[test]
+    fn a_preferred_dll_is_in_the_chain_and_serves_first() {
+        let resolver = HleResolver::new(HostPolicy::none());
+        let (ours_too, ours_only) = ("?_Xbad_alloc@std@@YAXXZ", "?_Xlength_error@std@@YAXPEBD@Z");
+        let exe = record(
+            &[
+                ("MSVCP140.dll", ours_too),
+                ("msvcp140.dll", ours_only),
+                ("b.dll", "F"),
+            ],
+            &[],
+        );
+        let found = [
+            (
+                PathBuf::from("game/b.dll"),
+                record(&[("msvcp140.dll", ours_too)], &["F"]),
+            ),
+            (PathBuf::from("game/msvcp140.dll"), record(&[], &[ours_too])),
+        ];
+        let exe = (Path::new("game/game.exe"), &exe);
+        let tally = |preferred: &[String]| {
+            let wanted = |dll: &str| title_dll(&resolver.host, dll, preferred);
+            let chain = dependency_chain(exe, &found, &wanted);
+            let title = TitleDlls {
+                wanted: &wanted,
+                preferred,
+                exports: title_exports(&found),
+            };
+            let mut dlls = BTreeMap::new();
+            let mut missing = MissingImports::new();
+            for link in &chain {
+                tally_image(
+                    link.path,
+                    link.info,
+                    &resolver,
+                    &title,
+                    &mut dlls,
+                    &mut missing,
+                );
+            }
+            let s = &dlls["msvcp140.dll"];
+            (names(&chain), (s.hle, s.title, s.missing))
+        };
+
+        let (chain, counts) = tally(&[]);
+        let rest = [
+            ("b.dll".into(), owned(&["game.exe"])),
+            ("game.exe".into(), owned(&[])),
+        ];
+        assert_eq!(chain, rest);
+        assert_eq!(counts, (2, 0, 0));
+
+        let (chain, counts) = tally(&owned(&["msvcp140.dll"]));
+        assert_eq!(
+            chain[0],
+            ("msvcp140.dll".into(), owned(&["b.dll", "game.exe"]))
+        );
+        assert_eq!(chain[1..], rest);
+        assert_eq!(counts, (1, 1, 0));
     }
 }
