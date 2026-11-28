@@ -389,17 +389,20 @@ pub(crate) fn report(fault: &Fault, out: &mut impl Write) {
     report_state(fault.registers, out);
 }
 
-/// The crash report of an exception in title code that no handler took:
-/// its code, then what [`report`] writes after its first line.
+/// The crash report of an exception in title code: its code and address,
+/// `what` (how far it got: no handler took it, or it reaches the title's
+/// unhandled-exception filter), then what [`report`] writes after its
+/// first line.
 pub(crate) fn report_exception(
     code: u32,
     record: &seh::ExceptionRecord,
     fault: &Fault,
+    what: &str,
     out: &mut impl Write,
 ) {
     let _ = writeln!(
         out,
-        "victory: exception {code:#010x} ({}) at {:#x} in title code",
+        "victory: exception {code:#010x} ({}) at {:#x} in title code, {what}",
         seh::status_name(code),
         record.address as usize
     );

@@ -193,7 +193,14 @@ the milestone that replaces it.
   not. Faults in our own code go to the handler that was installed before
   ours (Rust's, which aborts). Up to 8 handlers of ours (`register`); the
   alternate stack (64 KiB) is leaked when a thread ends. M2a.
-- `victory-loader`, `seh`: the context of a fault always carries MXCSR
+- `victory-loader`, `seh`: an exception no frame takes is reported to
+  stderr (code, address, registers, the stack's first qwords and the
+  unwinder's backtrace as `image+rva`) BEFORE the title's
+  unhandled-exception filter runs, and a line says what the filter did
+  (ended the process with the exception's code, had the thread go on,
+  passed it on to our crash report): the first run of a title ended in its
+  own crash reporter with nothing of ours in the log. The context of a
+  fault always carries MXCSR
   `0x1F80`, so resuming drops a rounding mode the title set; every SIGFPE
   is `STATUS_INTEGER_DIVIDE_BY_ZERO` and every SIGTRAP `STATUS_BREAKPOINT`
   (single steps included); dynamic function tables

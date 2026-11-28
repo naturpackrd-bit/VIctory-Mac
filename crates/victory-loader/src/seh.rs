@@ -979,19 +979,77 @@ fn raise_resuming(
         unsafe { restore(ctx, upper) }
     }
     if let Some(filter) = unhandled_filter() {
+        // Our report first: the title's filter (a crash reporter, usually)
+        // may end the process without a word to our log.
+        let text = report_text(
+            record,
+            ctx,
+            "reaching the title's unhandled-exception filter",
+        );
+        let _ = std::io::stderr().write_all(text.as_bytes());
         let pointers = ExceptionPointers {
             record,
             context: ctx,
         };
         match filter((&raw const pointers).cast()) {
-            // SAFETY: as above.
-            EXCEPTION_CONTINUE_EXECUTION => unsafe { restore(ctx, upper) },
-            // SAFETY: the end of the process, with the exception's code.
-            EXCEPTION_EXECUTE_HANDLER => unsafe { _exit(record.code as c_int) },
-            _ => {}
+            EXCEPTION_CONTINUE_EXECUTION => {
+                eprintln!("victory: the title's filter has the thread go on");
+                // SAFETY: as above.
+                unsafe { restore(ctx, upper) }
+            }
+            EXCEPTION_EXECUTE_HANDLER => {
+                eprintln!(
+                    "victory: the title's filter ends the process (exit code {:#x})",
+                    record.code
+                );
+                // SAFETY: the end of the process, with the exception's code.
+                unsafe { _exit(record.code as c_int) }
+            }
+            _ => eprintln!("victory: the title's filter passes the exception on"),
         }
     }
     fatal(record, ctx)
+}
+
+/// The crash report of `record` in `ctx`: its code and address, `what`
+/// after them, the registers and the stack's first qwords (`faults`), then
+/// the frames the unwinder finds from `ctx`, each as `image+rva`.
+fn report_text(record: &ExceptionRecord, ctx: &Context, what: &str) -> String {
+    let mut registers = ctx.to_registers();
+    let fault = Fault {
+        kind: fault_kind(record.code),
+        address: if record.code == STATUS_ACCESS_VIOLATION {
+            record.information[1] as usize
+        } else {
+            0
+        },
+        write: record.information[0] == 1,
+        trap: None,
+        error: 0,
+        registers: &mut registers,
+    };
+    let mut text = String::new();
+    crate::faults::report_exception(record.code, record, &fault, what, &mut text);
+    let frames = unwind::backtrace(ctx.to_unwind(), 32);
+    if frames.len() > 1 {
+        text.push_str("  backtrace:\n");
+        for (i, frame) in frames.iter().enumerate() {
+            let located = images::locate(*frame as usize);
+            text.push_str(&format!("    #{i:<2} {located}\n"));
+        }
+    }
+    text
+}
+
+/// The signal an exception code would have been.
+fn fault_kind(code: u32) -> FaultKind {
+    match code {
+        // A fail-fast comes as the #GP of `int 0x29`: SIGSEGV.
+        STATUS_ACCESS_VIOLATION | STATUS_STACK_BUFFER_OVERRUN => FaultKind::Access,
+        STATUS_ILLEGAL_INSTRUCTION | STATUS_PRIVILEGED_INSTRUCTION => FaultKind::IllegalInstruction,
+        STATUS_BREAKPOINT | STATUS_SINGLE_STEP => FaultKind::Breakpoint,
+        _ => FaultKind::Arithmetic,
+    }
 }
 
 /// The thread goes on in `ctx`, as [`RtlRestoreContext`] has it, with the
@@ -1057,31 +1115,10 @@ fn fail(code: u32, ctx: &Context) -> ! {
 /// The crash report of an exception no handler took (to stderr), and the
 /// end of the process with the status of the signal it would have been.
 fn fatal(record: &ExceptionRecord, ctx: &Context) -> ! {
-    let mut registers = ctx.to_registers();
-    let kind = match record.code {
-        // A fail-fast comes as the #GP of `int 0x29`: SIGSEGV.
-        STATUS_ACCESS_VIOLATION | STATUS_STACK_BUFFER_OVERRUN => FaultKind::Access,
-        STATUS_ILLEGAL_INSTRUCTION | STATUS_PRIVILEGED_INSTRUCTION => FaultKind::IllegalInstruction,
-        STATUS_BREAKPOINT | STATUS_SINGLE_STEP => FaultKind::Breakpoint,
-        _ => FaultKind::Arithmetic,
-    };
-    let fault = Fault {
-        kind,
-        address: if record.code == STATUS_ACCESS_VIOLATION {
-            record.information[1] as usize
-        } else {
-            0
-        },
-        write: record.information[0] == 1,
-        trap: None,
-        error: 0,
-        registers: &mut registers,
-    };
-    let mut text = String::new();
-    crate::faults::report_exception(record.code, record, &fault, &mut text);
+    let text = report_text(record, ctx, "that no handler took");
     let _ = std::io::stderr().write_all(text.as_bytes());
     // SAFETY: the end of the process.
-    unsafe { _exit(128 + crate::faults::signal_number(kind)) }
+    unsafe { _exit(128 + crate::faults::signal_number(fault_kind(record.code))) }
 }
 
 /// `RaiseFailFastException`'s work: `record` (or one of
