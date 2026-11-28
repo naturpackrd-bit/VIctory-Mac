@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use victory_platform::faults::{
     Fault, FaultKind, Faults, GENERAL_PROTECTION, Handled, Handler, PAGE_FAULT, Registers,
 };
-use victory_platform::{Host, Memory, Protection};
+use victory_platform::{Host, Memory, Protection, Thread as _};
 
 use crate::seh;
 
@@ -406,6 +406,24 @@ pub(crate) fn report_exception(
         seh::status_name(code),
         record.address as usize
     );
+    if code == seh::STATUS_ACCESS_VIOLATION && record.number_parameters >= 2 {
+        let how = match record.information[0] {
+            0 => "reading",
+            1 => "writing",
+            8 => "executing",
+            _ => "accessing",
+        };
+        let _ = writeln!(out, "  {how} {:#x}", record.information[1]);
+    }
+    let mut code_bytes = [0u8; 16];
+    if Host::read_into(record.address as usize, &mut code_bytes) {
+        let _ = write!(out, "  code:");
+        for byte in code_bytes {
+            let _ = write!(out, " {byte:02x}");
+        }
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "  thread {}", Host::thread_id());
     report_state(fault.registers, out);
 }
 

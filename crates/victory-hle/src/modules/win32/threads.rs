@@ -485,6 +485,13 @@ pub extern "win64" fn CreateThread(
         }
         state.id
     };
+    tracing::info!(
+        id,
+        start = %victory_loader::images::locate(start as usize),
+        stack = reserve,
+        suspended = suspend != 0,
+        "title thread created"
+    );
     if !thread_id.is_null() {
         // SAFETY: checked non-null; the title passes a place for the id.
         unsafe { thread_id.write_unaligned(id) };
